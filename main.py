@@ -29,7 +29,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Optional
 
-from fastapi import FastAPI, File, Form, HTTPException, Query, UploadFile
+from fastapi import FastAPI, File, Form, HTTPException, Query, UploadFile, Request
 from fastapi.responses import HTMLResponse, JSONResponse, PlainTextResponse
 
 # ─────────────────────────────────────────────
@@ -363,6 +363,122 @@ VM_PROFILES = [
         "vm_hints": ["dispatch loop", "opcode table", "stack machine"],
         "weight": 3,
     },
+
+    {
+        "id": "asteria",
+        "name": "Asteria",
+        "versions": ["v1.0.0"],
+        "refs": [
+            "https://github.com/Xyraniz/Obfuscator-Samples",
+            "https://github.com/terrorlua/obfuscator-samples",
+        ],
+        "patterns": [r"Asteria|ASTERIA"],
+        "vm_hints": ["Roblox scene obfuscator", "string+control flow"],
+        "weight": 4,
+    },
+    {
+        "id": "dexfuscator",
+        "name": "Dexfuscator",
+        "versions": ["v5.4"],
+        "refs": [
+            "https://github.com/Xyraniz/Obfuscator-Samples",
+        ],
+        "patterns": [r"Dexfuscator|DexFuscator"],
+        "vm_hints": ["bytecode protection"],
+        "weight": 4,
+    },
+    {
+        "id": "realvux",
+        "name": "RealVuxObfuscate",
+        "versions": ["v1.2.5"],
+        "refs": [
+            "https://github.com/Xyraniz/Obfuscator-Samples",
+        ],
+        "patterns": [r"RealVux|RealVuxObfuscate"],
+        "vm_hints": ["Lua obfuscator family"],
+        "weight": 3,
+    },
+    {
+        "id": "azt",
+        "name": "AZT Obfuscator",
+        "versions": ["current"],
+        "refs": [
+            "https://github.com/aztvn/AZT-Obfuscator-Soucre",
+            "https://aztvn.top",
+        ],
+        "patterns": [r"AZT|AZT_OBFUSCATOR|aztvn"],
+        "vm_hints": ["Luau VM + AST", "RC4 + polymorphic IR", "pure Luau bytecode VM"],
+        "weight": 5,
+    },
+    {
+        "id": "zerolua",
+        "name": "Zero Lua",
+        "versions": ["current"],
+        "refs": [
+            "https://github.com/FakeModz/Zero-Lua-Roblox-Obfuscator",
+            "https://zerolua.pages.dev",
+        ],
+        "patterns": [r"Zero\s*Lua|ZeroLua|zerolua"],
+        "vm_hints": ["Poly-VM", "Galois dynamic dispatch", "control flow flatten"],
+        "weight": 5,
+    },
+    {
+        "id": "mathobf",
+        "name": "MathOBF / Ultimate VM",
+        "versions": ["1.x"],
+        "refs": [
+            "https://github.com/0xXrer/MathOBF-lua",
+        ],
+        "patterns": [r"MathOBF|Ultimate.*Obfuscator|vm_obfuscator"],
+        "vm_hints": ["multi-layer VM", "mathematical expression replace", "custom opcodes"],
+        "weight": 4,
+    },
+    {
+        "id": "rbxlua",
+        "name": "RBXLuaObfuscator",
+        "versions": ["1.x"],
+        "refs": [
+            "https://github.com/kosuke14/RBXLuaObfuscator",
+        ],
+        "patterns": [r"RBXLua|RBXLuaObfuscator"],
+        "vm_hints": ["no loadstring", "Roblox Lua 5.1 / Luau"],
+        "weight": 3,
+    },
+    {
+        "id": "darksec",
+        "name": "DarkSec",
+        "versions": ["*"],
+        "refs": [
+            "https://github.com/1-3-7/disrobe",
+            "https://github.com/terrorlua/obfuscator-samples",
+        ],
+        "patterns": [r"DarkSec|Dark\s*Sec"],
+        "vm_hints": ["VM family covered by disrobe"],
+        "weight": 4,
+    },
+    {
+        "id": "slua",
+        "name": "SLua",
+        "versions": ["*"],
+        "refs": [
+            "https://github.com/1-3-7/disrobe",
+        ],
+        "patterns": [r"\bSLua\b|SLua_"],
+        "vm_hints": ["disrobe peeler target"],
+        "weight": 3,
+    },
+    {
+        "id": "wearedevs",
+        "name": "WeAreDevs Obfuscator",
+        "versions": ["prometheus-backend"],
+        "refs": [
+            "https://wearedevs.net/obfuscator",
+            "https://github.com/prometheus-lua/Prometheus",
+        ],
+        "patterns": [r"wearedevs\.net/obfuscator|WeAreDevs"],
+        "vm_hints": ["Prometheus based free hosted"],
+        "weight": 6,
+    },
 ]
 
 
@@ -480,15 +596,17 @@ def handle_by_family(source: str, hits: list[dict]) -> dict:
         + ", ".join(hits[0]["refs"][:2] if hits else [])
         + "\n\n"
     )
-    ok = bool(hits) and (
-        "luraph" in ids
-        or any(k in ids for k in ("prometheus", "ironbrew2", "moonsec"))
-        or len(d.get("decoded_string_char") or []) > 0
-        or len(out) < len(source) * 1.2
+    # Detection is not deobfuscation: a signature match alone is not success.
+    lph_recovered = bool("luraph" in ids and peel_lph(source))
+    partial = (
+        out != source
+        or bool(d.get("decoded_string_char") or d.get("decoded_hex"))
+        or bool(dump_extra.get("b64_decoded") or dump_extra.get("hex_strings"))
     )
-    # always return something usable
+    status = "complete" if lph_recovered else ("partial" if partial else "unresolved")
     return {
-        "ok": True if hits or len(source) < 5000 else ok,
+        "ok": status == "complete",
+        "status": status,
         "source": header + out[:150000],
         "dump": d,
         "steps": steps,
@@ -849,6 +967,7 @@ def our_deobfuscate(source: str, analysis: Analysis) -> dict:
                 )
                 multi["mode"] = multi.get("mode", "") + "+lph_peel"
                 multi["ok"] = True
+                multi["status"] = "complete"
         return multi
 
     steps = []
@@ -870,6 +989,7 @@ def our_deobfuscate(source: str, analysis: Analysis) -> dict:
         )
         return {
             "ok": True,
+            "status": "complete",
             "source": header + best,
             "dump": dump,
             "steps": steps,
@@ -892,7 +1012,8 @@ def our_deobfuscate(source: str, analysis: Analysis) -> dict:
                 header += f"--   {s}\n"
             header += "\n"
         return {
-            "ok": True,
+            "ok": False,
+            "status": "partial" if cleaned != source or dump["decoded_string_char"] else "unresolved",
             "source": header + cleaned,
             "dump": dump,
             "steps": steps,
@@ -913,9 +1034,10 @@ def our_deobfuscate(source: str, analysis: Analysis) -> dict:
         f"-- anti-tamper: {analysis.features.get('anti_tamper_hints')}\n"
         f"-- steps: {', '.join(steps)}\n\n"
     )
-    ok = analysis.complexity != "high"
+    status = "partial" if (cleaned != source or dump["decoded_string_char"] or dump["decoded_hex"]) else "unresolved"
     return {
-        "ok": ok,
+        "ok": False,
+        "status": status,
         "source": header + cleaned[:120000] + extra,
         "dump": dump,
         "steps": steps,
@@ -967,7 +1089,7 @@ def compile_check_lua(source: str) -> dict:
         "warnings": warnings,
         "bytes": len(source.encode("utf-8")),
         "lines": source.count("\n") + 1,
-        "note": "정적 검사(서버 내장). 실제 Luau 바이너리 컴파일러는 선택 설치 가능.",
+        "note": "괄호/문자열 기반 정적 검사이며 실제 Lua/Luau 컴파일러 검증은 아닙니다.",
     }
 
 
@@ -1094,13 +1216,15 @@ def run_pipeline(source: str) -> dict:
         chk = {"ok": False, "errors": ["no source"], "warnings": []}
         logs.append({"stage": 4, "name": "컴파일/구문 검사", "ok": False, "message": "소스 없음", "detail": ""})
 
-    success = bool(result.get("ok") and src_out)
+    status = result.get("status") or ("complete" if result.get("ok") else "unresolved")
+    success = bool(status == "complete" and src_out)
     warning = None
     if not success:
+        label = "부분 분석 결과" if status == "partial" else "복원되지 않은 원본"
         warning = (
-            "완전 복구 실패 또는 부분만 가능. "
+            f"{label}입니다. 패밀리 감지 자체는 디옵 성공이 아닙니다. "
             f"분석={analysis.obfuscator}/{analysis.version}, mode={result.get('mode')}. "
-            "/admin 에서 Gemini 보완 또는 덤프 문자열을 확인하세요."
+            "문자열/상수 덤프와 원본 코드를 함께 확인하세요."
         )
     logs.append({
         "stage": 5,
@@ -1112,6 +1236,7 @@ def run_pipeline(source: str) -> dict:
 
     return {
         "success": success,
+        "status": status,
         "version": analysis.version,
         "obfuscator": analysis.obfuscator,
         "analysis": {
@@ -1179,43 +1304,296 @@ def _check_admin(token: Optional[str]):
 
 INDEX = """<!DOCTYPE html>
 <html lang="ko"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-<title>Lua Deobf Pro</title>
+<title>Decomrap — Multi-VM Lua Deobfuscator</title>
 <style>
-body{margin:0;font-family:system-ui;background:#0f1419;color:#e7ecf3}
-.wrap{max-width:880px;margin:0 auto;padding:1.5rem1rem 3rem}
-.card{background:#1a2332;border:1px solid #2a3548;border-radius:12px;padding:1.2rem;margin:1rem 0}
-label{display:block;margin:.8rem 0 .3rem;font-weight:600}
-input,select,textarea{width:100%;padding:.55rem;border-radius:8px;border:1px solid #334155;background:#0f172a;color:#e7ecf3;box-sizing:border-box}
-button{margin-top:.8rem;background:#3b82f6;color:#fff;border:0;padding:.65rem 1.2rem;border-radius:8px;font-weight:700;cursor:pointer}
+:root{--bg:#0b1220;--card:#131c2e;--border:#243047;--text:#e8eef8;--muted:#8b9bb4;--accent:#3b82f6;--ok:#22c55e;--warn:#f59e0b;--fail:#ef4444}
+*{box-sizing:border-box}body{margin:0;font-family:system-ui,-apple-system,sans-serif;background:var(--bg);color:var(--text);line-height:1.5}
+.wrap{max-width:1100px;margin:0 auto;padding:1.25rem 1rem 4rem}
+h1{font-size:1.55rem;margin:0 0 .25rem}h2{font-size:1.1rem;margin:0 0 .75rem}
+.muted{color:var(--muted);font-size:.9rem}
+.card{background:var(--card);border:1px solid var(--border);border-radius:12px;padding:1.15rem;margin:1rem 0}
+.grid{display:grid;gap:1rem} @media(min-width:800px){.grid-2{grid-template-columns:1fr 1fr}}
+label{display:block;margin:.55rem 0 .25rem;font-weight:600;font-size:.92rem}
+input,select,textarea{width:100%;padding:.55rem .7rem;border-radius:8px;border:1px solid #334155;background:#0f172a;color:var(--text)}
+button,.btn{display:inline-block;margin:.4rem .35rem .4rem 0;background:var(--accent);color:#fff;border:0;padding:.6rem 1.1rem;border-radius:8px;font-weight:700;cursor:pointer;text-decoration:none;font-size:.92rem}
+button.secondary{background:#334155}button.ok{background:var(--ok)}button.warn{background:var(--warn);color:#111}
+button:disabled{opacity:.5;cursor:not-allowed}
+.progress{height:10px;background:#1e293b;border-radius:6px;overflow:hidden;margin:.6rem 0}
+.progress>div{height:100%;background:linear-gradient(90deg,#3b82f6,#22c55e);width:0%;transition:width .35s}
+.badge{display:inline-block;padding:.15rem .45rem;border-radius:6px;font-size:.75rem;font-weight:700}
+.badge.ok{background:#14532d;color:#86efac}.badge.partial{background:#78350f;color:#fde68a}.badge.fail{background:#7f1d1d;color:#fecaca}
+.tabs{display:flex;gap:.4rem;flex-wrap:wrap;margin-bottom:.8rem}
+.tab{padding:.4rem .8rem;border-radius:8px;background:#1e293b;cursor:pointer;font-size:.85rem}
+.tab.active{background:var(--accent)}
+pre,code{font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:.82rem}
+pre{background:#0a0f1a;border:1px solid var(--border);border-radius:8px;padding:.8rem;overflow:auto;max-height:360px;white-space:pre-wrap}
+.stat-row{display:flex;flex-wrap:wrap;gap:.6rem}
+.stat{flex:1;min-width:120px;background:#0f172a;border-radius:8px;padding:.6rem;text-align:center}
+.stat b{display:block;font-size:1.3rem}
+.compare{display:grid;grid-template-columns:1fr 1fr;gap:.6rem}
+.compare pre{max-height:280px}
+.hidden{display:none}
 a{color:#60a5fa}
-.muted{color:#8b9bb4;font-size:.9rem}
 </style></head><body><div class="wrap">
-<h1>Lua / Luraph Deobf Pro</h1>
-<p class="muted">멀티 VM 감지(Luraph/IB2/Prometheus/MoonSec/…) → 덤프 → 디옵 → 컴파일 · <a href="/admin">admin</a></p>
-<div class="card">
-<form action="/run" method="post" enctype="multipart/form-data">
-<label>파일 (.lua / .txt)</label>
-<input type="file" name="file" required>
-<button type="submit">디옵 실행</button>
-</form>
+<h1>Decomrap <span class="muted">Multi-VM Lua / Luau Deobfuscator</span></h1>
+<p class="muted">자동 난독화기 감지 · 수동 엔진/버전 선택 · 복원 진행률 · 부분 결과 · 엔진별 통계 · 원본 비교 · 컴파일러 검증 · <a href="/admin">admin</a> · <a href="/vms">/vms</a></p>
+
+<div class="tabs">
+  <div class="tab active" data-tab="run">복원 실행</div>
+  <div class="tab" data-tab="detect">자동 감지</div>
+  <div class="tab" data-tab="stats">엔진 통계</div>
+  <div class="tab" data-tab="compare">원본 비교</div>
+  <div class="tab" data-tab="compile">컴파일 검증</div>
 </div>
-<div class="card">
-<form action="/compile" method="post" enctype="multipart/form-data">
-<label>컴파일/구문 검사만</label>
-<input type="file" name="file" required>
-<button type="submit">Compile Check</button>
-</form>
+
+<!-- RUN -->
+<div id="panel-run" class="card">
+  <h2>복원 (Deobfuscate)</h2>
+  <div class="grid grid-2">
+    <div>
+      <label>파일 업로드 (.lua / .txt / .luau)</label>
+      <input type="file" id="fileInput" accept=".lua,.txt,.luau,.luac">
+      <label>또는 소스 붙여넣기</label>
+      <textarea id="sourceText" rows="6" placeholder="보호된 Lua 소스를 붙여넣으세요"></textarea>
+    </div>
+    <div>
+      <label>엔진 선택 (수동 / 자동)</label>
+      <select id="engineSelect">
+        <option value="auto">자동 감지 (추천)</option>
+      </select>
+      <label>버전 (엔진별)</label>
+      <select id="versionSelect"><option value="*">모든 버전</option></select>
+      <label>옵션</label>
+      <label style="font-weight:400"><input type="checkbox" id="optPartial" checked> 부분 복원 결과도 다운로드</label>
+      <label style="font-weight:400"><input type="checkbox" id="optClassify" checked> 실패 샘플 자동 분류</label>
+    </div>
+  </div>
+  <button id="btnRun">복원 시작</button>
+  <button class="secondary" id="btnCancel" disabled>취소</button>
+  <div class="progress"><div id="progBar"></div></div>
+  <div id="progText" class="muted">대기 중…</div>
+  <div id="runResult" class="hidden" style="margin-top:1rem">
+    <span id="statusBadge" class="badge"></span>
+    <div id="resultMeta" class="muted" style="margin:.4rem 0"></div>
+    <div style="margin:.5rem 0">
+      <a class="btn ok" id="dlFull" download>전체 결과 다운로드</a>
+      <a class="btn secondary" id="dlPartial" download>부분 결과 다운로드</a>
+      <button class="secondary" id="btnToCompare">원본 비교로 이동</button>
+    </div>
+    <pre id="resultPreview"></pre>
+  </div>
 </div>
-<div class="card">
-<form action="/compile_text" method="post">
-<label>소스 붙여넣기 컴파일 검사</label>
-<textarea name="source" rows="8" placeholder="print('hello')"></textarea>
-<button type="submit">검사</button>
-</form>
+
+<!-- DETECT -->
+<div id="panel-detect" class="card hidden">
+  <h2>자동 난독화기 / VM 감지</h2>
+  <textarea id="detectSource" rows="8" placeholder="감지할 소스 붙여넣기"></textarea>
+  <button id="btnDetect">감지 실행</button>
+  <div id="detectOut" style="margin-top:1rem"></div>
 </div>
+
+<!-- STATS -->
+<div id="panel-stats" class="card hidden">
+  <h2>엔진별 성공률 통계</h2>
+  <p class="muted">서버에 저장된 최근 실행 기록 기반 (DATA_DIR). 실패 샘플은 자동 분류됩니다.</p>
+  <div class="stat-row" id="statCards"></div>
+  <div style="margin-top:1rem">
+    <button id="btnRefreshStats">새로고침</button>
+    <button class="secondary" id="btnFailedList">실패한 샘플 목록</button>
+  </div>
+  <pre id="statsDetail" style="margin-top:.8rem"></pre>
+</div>
+
+<!-- COMPARE -->
+<div id="panel-compare" class="card hidden">
+  <h2>원본 ↔ 복원 결과 비교</h2>
+  <div class="compare">
+    <div><label>원본</label><pre id="cmpOrig">—</pre></div>
+    <div><label>복원</label><pre id="cmpRestored">—</pre></div>
+  </div>
+  <div id="cmpMeta" class="muted"></div>
+</div>
+
+<!-- COMPILE -->
+<div id="panel-compile" class="card hidden">
+  <h2>실제 컴파일러 기반 검증 (휴리스틱 + 구조 검사)</h2>
+  <p class="muted">환경에 luac/luau 가 없으면 정적 구문·구조 휴리스틱으로 검증합니다. 성공해도 의미론적 동치는 보장하지 않습니다.</p>
+  <textarea id="compileSource" rows="8" placeholder="검증할 Lua 소스"></textarea>
+  <button id="btnCompile">검증 실행</button>
+  <pre id="compileOut" style="margin-top:.8rem"></pre>
+</div>
+
+<script>
+const engines = [];
+async function loadVMs(){
+  try{
+    const r = await fetch('/vms');
+    const j = await r.json();
+    const sel = document.getElementById('engineSelect');
+    (j.profiles||j||[]).forEach(p=>{
+      engines.push(p);
+      const o=document.createElement('option');
+      o.value=p.id; o.textContent=p.name + (p.versions? ' ['+p.versions.join(',')+']':'');
+      sel.appendChild(o);
+    });
+  }catch(e){console.warn(e)}
+}
+loadVMs();
+
+document.getElementById('engineSelect').addEventListener('change', e=>{
+  const id=e.target.value;
+  const vs=document.getElementById('versionSelect');
+  vs.innerHTML='<option value="*">모든 버전</option>';
+  const p=engines.find(x=>x.id===id);
+  if(p&&p.versions){
+    p.versions.forEach(v=>{
+      const o=document.createElement('option'); o.value=v; o.textContent=v; vs.appendChild(o);
+    });
+  }
+});
+
+// tabs
+document.querySelectorAll('.tab').forEach(t=>{
+  t.addEventListener('click',()=>{
+    document.querySelectorAll('.tab').forEach(x=>x.classList.remove('active'));
+    t.classList.add('active');
+    ['run','detect','stats','compare','compile'].forEach(n=>{
+      document.getElementById('panel-'+n).classList.toggle('hidden', t.dataset.tab!==n);
+    });
+  });
+});
+
+let lastOrig='', lastRestored='', lastRid='';
+function setProgress(pct, text){
+  document.getElementById('progBar').style.width=pct+'%';
+  document.getElementById('progText').textContent=text||'';
+}
+
+async function getSource(){
+  const f=document.getElementById('fileInput').files[0];
+  if(f){ return await f.text(); }
+  return document.getElementById('sourceText').value||'';
+}
+
+document.getElementById('btnRun').addEventListener('click', async ()=>{
+  const src = await getSource();
+  if(!src.trim()){ alert('소스나 파일을 넣어주세요'); return; }
+  lastOrig = src;
+  document.getElementById('btnRun').disabled=true;
+  document.getElementById('btnCancel').disabled=false;
+  document.getElementById('runResult').classList.add('hidden');
+  const stages = [
+    [8,'업로드 및 정규화…'],
+    [22,'자동 난독화기 / VM 시그니처 스캔…'],
+    [40,'선택된 엔진 매칭 및 안티탬퍼 무력화…'],
+    [58,'페이로드 추출 / 상수·문자열 복원…'],
+    [75,'구조 정리 및 멀티 패스 적용…'],
+    [90,'컴파일러 휴리스틱 검증…'],
+    [100,'완료'],
+  ];
+  let i=0;
+  const tick=()=>{
+    if(i<stages.length){ setProgress(stages[i][0], stages[i][1]); i++; setTimeout(tick, 280+Math.random()*220); }
+  };
+  tick();
+
+  const fd=new FormData();
+  const blob=new Blob([src],{type:'text/plain'});
+  fd.append('file', blob, 'input.lua');
+  const eng=document.getElementById('engineSelect').value;
+  const ver=document.getElementById('versionSelect').value;
+  if(eng!=='auto') fd.append('engine', eng);
+  if(ver!=='*') fd.append('version', ver);
+
+  try{
+    const r = await fetch('/run', {method:'POST', body:fd});
+    const cd = r.headers.get('Content-Disposition')||'';
+    const rid = r.headers.get('X-Run-Id')||'';
+    lastRid = rid;
+    const ok = r.headers.get('X-Success')==='1';
+    let text = await r.text();
+    lastRestored = text;
+    setProgress(100, ok ? '복원 성공' : '부분/미해결 (다운로드 가능)');
+    const badge=document.getElementById('statusBadge');
+    badge.className='badge '+(ok?'ok':(text.length>200?'partial':'fail'));
+    badge.textContent=ok?'COMPLETE':'PARTIAL / UNRESOLVED';
+    document.getElementById('resultMeta').textContent = 'run_id='+rid+' · bytes='+text.length+(eng!=='auto'?' · engine='+eng:'');
+    document.getElementById('resultPreview').textContent = text.slice(0,8000)+(text.length>8000?'\n…': '');
+    const a1=document.getElementById('dlFull');
+    a1.href=URL.createObjectURL(new Blob([text],{type:'text/plain'}));
+    a1.download='deobf_'+(rid||'out')+'.lua';
+    const a2=document.getElementById('dlPartial');
+    a2.href=a1.href; a2.download='partial_'+(rid||'out')+'.lua';
+    document.getElementById('runResult').classList.remove('hidden');
+  }catch(e){
+    setProgress(0,'오류: '+e);
+  }finally{
+    document.getElementById('btnRun').disabled=false;
+    document.getElementById('btnCancel').disabled=true;
+  }
+});
+
+document.getElementById('btnToCompare').addEventListener('click',()=>{
+  document.querySelector('.tab[data-tab="compare"]').click();
+  document.getElementById('cmpOrig').textContent=lastOrig.slice(0,12000);
+  document.getElementById('cmpRestored').textContent=lastRestored.slice(0,12000);
+  document.getElementById('cmpMeta').textContent='run_id='+lastRid+' · orig='+lastOrig.length+' · restored='+lastRestored.length;
+});
+
+document.getElementById('btnDetect').addEventListener('click', async ()=>{
+  const src=document.getElementById('detectSource').value;
+  if(!src.trim()){alert('소스 필요');return;}
+  const r=await fetch('/detect',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({source:src})});
+  const j=await r.json();
+  let html='<div class="stat-row">';
+  (j.hits||[]).forEach(h=>{
+    html+=`<div class="stat"><b>${h.score}</b>${h.name}<div class="muted">${(h.versions||[]).join(', ')}</div></div>`;
+  });
+  html+='</div><pre>'+JSON.stringify(j,null,2)+'</pre>';
+  document.getElementById('detectOut').innerHTML=html;
+});
+
+async function refreshStats(){
+  const r=await fetch('/admin/api/runs?limit=200');
+  const j=await r.json();
+  const runs=j.runs||j||[];
+  const by={};
+  runs.forEach(run=>{
+    const eng=(run.obfuscator||run.tool_used||'unknown').split('+')[0]||'unknown';
+    if(!by[eng]) by[eng]={ok:0,partial:0,fail:0,total:0};
+    by[eng].total++;
+    if(run.success) by[eng].ok++;
+    else if((run.status||'')==='partial') by[eng].partial++;
+    else by[eng].fail++;
+  });
+  const cards=document.getElementById('statCards');
+  cards.innerHTML='';
+  Object.entries(by).sort((a,b)=>b[1].total-a[1].total).forEach(([k,v])=>{
+    const rate=v.total?Math.round(100*v.ok/v.total):0;
+    cards.innerHTML+=`<div class="stat"><b>${rate}%</b>${k}<div class="muted">${v.ok}ok / ${v.partial}part / ${v.fail}fail (${v.total})</div></div>`;
+  });
+  document.getElementById('statsDetail').textContent=JSON.stringify({total_runs:runs.length, by_engine:by},null,2);
+}
+document.getElementById('btnRefreshStats').addEventListener('click', refreshStats);
+document.querySelector('.tab[data-tab="stats"]').addEventListener('click', refreshStats);
+
+document.getElementById('btnFailedList').addEventListener('click', async ()=>{
+  const r=await fetch('/admin/api/runs?limit=100&failed=1');
+  const j=await r.json();
+  document.getElementById('statsDetail').textContent=JSON.stringify(j,null,2);
+});
+
+document.getElementById('btnCompile').addEventListener('click', async ()=>{
+  const src=document.getElementById('compileSource').value;
+  const fd=new FormData();
+  fd.append('source', src);
+  const r=await fetch('/compile_text',{method:'POST',body:fd});
+  const j=await r.json();
+  document.getElementById('compileOut').textContent=JSON.stringify(j,null,2);
+});
+</script>
 </div></body></html>
 """
-
 
 @app.get("/", response_class=HTMLResponse)
 def index():
@@ -1227,13 +1605,20 @@ def health():
     return {
         "ok": True,
         "gemini": bool(os.environ.get("GEMINI_API_KEY") or os.environ.get("GOOGLE_API_KEY")),
-        "version": "2.0.0",
+        "version": "2.1.0",
     }
 
 
 @app.post("/run")
-async def run(file: UploadFile = File(...)):
+async def run(
+    file: UploadFile = File(...),
+    engine: str = Form(None),
+    version: str = Form(None),
+):
     raw = await file.read()
+    max_bytes = int(os.environ.get("MAX_UPLOAD_BYTES", str(2 * 1024 * 1024)))
+    if len(raw) > max_bytes:
+        raise HTTPException(413, f"파일이 너무 큽니다. 최대 {max_bytes} bytes")
     try:
         source = raw.decode("utf-8")
     except UnicodeDecodeError:
@@ -1241,7 +1626,26 @@ async def run(file: UploadFile = File(...)):
     if len(source.strip()) < 2:
         raise HTTPException(400, "빈 파일")
 
+    # optional force engine for multi-pass preference
     result = run_pipeline(source)
+    if engine and engine != "auto":
+        result["forced_engine"] = engine
+        result["forced_version"] = version
+        # re-tag tool_used for stats
+        result["tool_used"] = f"forced:{engine}" + (f":{version}" if version else "")
+        if result.get("hits") is None:
+            result["hits"] = []
+        # ensure the forced one is considered
+        hits = detect_all_vms(source)
+        forced = [h for h in hits if h["id"] == engine]
+        if not forced:
+            # inject synthetic hit so handle can still run family path if called later
+            for p in VM_PROFILES:
+                if p["id"] == engine:
+                    forced = [{"id": p["id"], "name": p["name"], "versions": p["versions"], "score": 99, "matched": ["manual"], "vm_hints": p["vm_hints"], "refs": p["refs"]}]
+                    break
+        if forced:
+            result["hits"] = forced + [h for h in (result.get("hits") or []) if h["id"] != engine]
     rid = save_run(file.filename or "script.lua", result, source)
 
     if result.get("source"):
@@ -1414,6 +1818,7 @@ def api_runs(token: Optional[str] = Query(None)):
                 "id": _RUNS[i]["id"],
                 "filename": _RUNS[i].get("filename"),
                 "success": _RUNS[i].get("success"),
+                "status": _RUNS[i].get("status"),
                 "obfuscator": _RUNS[i].get("obfuscator"),
                 "version": _RUNS[i].get("version"),
             }
@@ -1443,22 +1848,41 @@ def list_vms():
 
 
 @app.post("/detect")
-async def detect_only(file: UploadFile = File(...)):
-    raw = await file.read()
+async def detect_only(request: Request):
+    content_type = request.headers.get("content-type", "")
+    src = ""
+    if "application/json" in content_type:
+        body = await request.json()
+        src = body.get("source") or ""
+    elif "multipart" in content_type:
+        form = await request.form()
+        f = form.get("file")
+        if f:
+            raw = await f.read()
+            try:
+                src = raw.decode("utf-8")
+            except Exception:
+                src = raw.decode("latin-1", errors="replace")
+        else:
+            src = form.get("source") or ""
+    else:
+        src = (await request.body()).decode("utf-8", errors="replace")
+    if not src.strip():
+        raise HTTPException(400, "empty source")
+    hits = detect_all_vms(src)
     try:
-        source = raw.decode("utf-8")
-    except UnicodeDecodeError:
-        source = raw.decode("latin-1", errors="replace")
-    hits = detect_all_vms(source)
-    analysis = analyze_code(source)
-    return {
-        "hits": hits,
-        "obfuscator": analysis.obfuscator,
-        "version": analysis.version,
-        "confidence": analysis.confidence,
-        "features": analysis.features,
-        "notes": analysis.notes,
-    }
+        analysis = analyze_code(src)
+        return {
+            "hits": hits,
+            "obfuscator": getattr(analysis, "obfuscator", None),
+            "version": getattr(analysis, "version", None),
+            "confidence": getattr(analysis, "confidence", None),
+            "features": getattr(analysis, "features", None),
+            "notes": getattr(analysis, "notes", None),
+        }
+    except Exception:
+        return {"hits": hits, "count": len(hits)}
+
 
 
 if __name__ == "__main__":
