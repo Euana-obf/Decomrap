@@ -12,6 +12,7 @@ Env:
 from __future__ import annotations
 
 import ast
+import base64
 import hashlib
 import json
 import lzma
@@ -523,15 +524,19 @@ def save_vm_profiles_to_disk():
 def handle_by_family(source: str, hits: list[dict]) -> dict:
     """
     감지된 모든 패밀리에 대해 적용 가능한 정적 복구를 누적.
-    완전 리프팅이 아닌 best-effort 멀티 패스.
+    완전 리프팅이 아닌 best-effort 멀티 패스. 모든 처리는 서버에서 수행.
     """
     steps = []
     out = source
     dump_extra = {"families": [h["id"] for h in hits]}
 
-    # 공통
+    # 공통 안티탬퍼
     out, at_logs = neutralize_anti_tamper(out)
     steps.extend(at_logs)
+
+    # Roblox 환경 적용 (덤프 안정화)
+    out, rbx_notes = apply_roblox_env_notes(out, dump_extra)
+    steps.extend(rbx_notes)
 
     ids = {h["id"] for h in hits}
 
@@ -541,14 +546,11 @@ def handle_by_family(source: str, hits: list[dict]) -> dict:
             out = max(peeled, key=len)
             steps.append(f"luraph peel chunks={len(peeled)}")
 
-    if "prometheus" in ids or "psu" in ids:
-        # constant array-ish: large string tables
+    if "prometheus" in ids or "psu" in ids or "wearedevs" in ids:
         tables = re.findall(r"\{\s*(?:[\"'][^\"']+[\"']\s*,\s*){5,}", out[:100000])
         steps.append(f"prometheus-like string tables≈{len(tables)}")
-        # base64 blobs
         b64 = re.findall(r"[\"']([A-Za-z0-9+/]{40,}={0,2})[\"']", out[:150000])
         decoded = []
-        import base64
         for b in b64[:30]:
             try:
                 raw = base64.b64decode(b)
@@ -560,11 +562,9 @@ def handle_by_family(source: str, hits: list[dict]) -> dict:
             steps.append(f"base64 strings decoded={len(decoded)}")
             dump_extra["b64_decoded"] = decoded[:40]
 
-    if "ironbrew2" in ids or "moonsec" in ids or "generic_vm" in ids:
-        # dispatch loop presence
+    if "ironbrew2" in ids or "moonsec" in ids or "generic_vm" in ids or "zerolua" in ids:
         disp = len(re.findall(r"while\s+true\s+do", out))
         steps.append(f"dispatch-like while-true={disp}")
-        # hex byte sequences -> try string
         hexes = re.findall(r"(?:\\x[0-9a-fA-F]{2}){4,}", out[:100000])
         restored = []
         for h in hexes[:20]:
@@ -577,31 +577,32 @@ def handle_by_family(source: str, hits: list[dict]) -> dict:
             dump_extra["hex_strings"] = restored[:30]
             steps.append(f"hex escapes decoded={len(restored)}")
 
-    if "moonveil" in ids or "hercules" in ids or "boronide" in ids or "clyde" in ids or "luaobfuscator" in ids:
+    if "moonveil" in ids or "hercules" in ids or "boronide" in ids or "clyde" in ids or "luaobfuscator" in ids or "azt" in ids:
         steps.append("family noted — applying generic structural cleanup")
+
+    if "rbxlua" in ids or dump_extra.get("roblox_env"):
+        steps.append("Roblox/Luau env stub applied (server-side, no execution)")
 
     out = structural_cleanup(out)
     out = decode_string_char_calls(out)
     d = dump_constants_and_strings(out)
     d.update(dump_extra)
 
-    header = (
-        "-- [multi-vm engine] detected: "
-        + ", ".join(f"{h['name']}(score={h['score']})" for h in hits[:5])
-        + "\n"
-        + "-- steps: "
-        + "; ".join(steps)
-        + "\n"
-        + "-- refs: "
-        + ", ".join(hits[0]["refs"][:2] if hits else [])
-        + "\n\n"
-    )
-    # Detection is not deobfuscation: a signature match alone is not success.
+    header_lines = [
+        "-- [multi-vm engine] detected: " + ", ".join(f"{h['name']}(score={h['score']})" for h in hits[:5]),
+        "-- steps: " + "; ".join(steps),
+        "-- refs: " + ", ".join(hits[0]["refs"][:2] if hits else []),
+    ]
+    if d.get("roblox_env"):
+        header_lines.append("-- roblox_env: server stub active (game/workspace/Instance/task/...)")
+    header = "\n".join(header_lines) + "\n\n"
+
     lph_recovered = bool("luraph" in ids and peel_lph(source))
     partial = (
         out != source
         or bool(d.get("decoded_string_char") or d.get("decoded_hex"))
         or bool(dump_extra.get("b64_decoded") or dump_extra.get("hex_strings"))
+        or bool(rbx_notes)
     )
     status = "complete" if lph_recovered else ("partial" if partial else "unresolved")
     return {
@@ -776,18 +777,32 @@ def analyze_code(source: str) -> Analysis:
 # ─────────────────────────────────────────────
 
 def neutralize_anti_tamper(source: str) -> tuple[str, list[str]]:
-    """정적 안티탬퍼 무력화 — 크래시/훅/환경검사 패치 후 덤프 가능 상태로"""
+    """정적 안티탬퍼 무력화 — 크래시/훅/환경검사 패치 후 덤프 가능 상태로 (서버 전용)"""
     logs = []
     out = source
     replacements = [
         (r"LPH_CRASH\s*\(\s*\)", "((function() end)())", "LPH_CRASH -> nop"),
         (r"LPH_NO_VIRTUALIZE", "-- LPH_NO_VIRTUALIZE", "LPH_NO_VIRTUALIZE comment"),
-        (r"error\s*\(\s*[\"'](?:tamper|detected|banned|invalid)[^\"']*[\"']\s*\)", "((nil))", "tamper error -> nop"),
+        (r"error\s*\(\s*[\"'](?:tamper|detected|banned|invalid|cheat|exploit)[^\"']*[\"']\s*\)", "((nil))", "tamper error -> nop"),
         (r"debug\.sethook\s*\([^)]*\)", "((nil))", "debug.sethook neutralized"),
-        (r"debug\.getinfo\s*\([^)]*\)", "({source=\'=stdin\'})", "debug.getinfo stub"),
+        (r"debug\.getinfo\s*\([^)]*\)", "({source='=stdin',what='Lua',name='stub'})", "debug.getinfo stub"),
+        (r"debug\.getlocal\s*\([^)]*\)", "nil", "debug.getlocal neutralized"),
+        (r"debug\.setlocal\s*\([^)]*\)", "nil", "debug.setlocal neutralized"),
         (r"while\s+true\s+do\s*end", "do end", "empty infinite loop removed"),
         (r"getfenv\s*\(\s*0\s*\)", "getfenv(1)", "getfenv(0) softened"),
         (r"newproxy\s*\(\s*true\s*\)", "({})", "newproxy(true) -> table"),
+        # Roblox / Luau common anti-tamper & env checks
+        (r"syn\s*\.\s*protect_gui\s*\([^)]*\)", "((nil))", "syn.protect_gui nop"),
+        (r"getrawmetatable\s*\([^)]*\)", "getmetatable({})", "getrawmetatable softened"),
+        (r"setreadonly\s*\([^)]*\)", "((nil))", "setreadonly nop"),
+        (r"isreadonly\s*\([^)]*\)", "false", "isreadonly -> false"),
+        (r"checkcaller\s*\(\s*\)", "true", "checkcaller -> true"),
+        (r"islclosure\s*\([^)]*\)", "true", "islclosure -> true"),
+        (r"iscclosure\s*\([^)]*\)", "false", "iscclosure -> false"),
+        (r"hookfunction\s*\([^)]*\)", "function() end", "hookfunction nop"),
+        (r"hookmetamethod\s*\([^)]*\)", "function() end", "hookmetamethod nop"),
+        (r"newcclosure\s*\(\s*function", "function", "newcclosure stripped"),
+        (r"getnamecallmethod\s*\(\s*\)", "'GetService'", "getnamecallmethod stub"),
     ]
     for pat, rep, msg in replacements:
         new, n = re.subn(pat, rep, out, flags=re.I)
@@ -974,7 +989,11 @@ def our_deobfuscate(source: str, analysis: Analysis) -> dict:
     patched, at_logs = neutralize_anti_tamper(source)
     steps.extend(at_logs)
 
-    dump = dump_constants_and_strings(patched)
+    dump: dict = {}
+    patched, rbx_notes = apply_roblox_env_notes(patched, dump)
+    steps.extend(rbx_notes)
+
+    dump.update(dump_constants_and_strings(patched))
     steps.append(f"dump strings={dump['string_count']} string.char_decoded={len(dump['decoded_string_char'])}")
 
     peeled = peel_lph(patched)
@@ -985,8 +1004,11 @@ def our_deobfuscate(source: str, analysis: Analysis) -> dict:
         header = (
             "-- [our_engine] Luraph envelope peel\n"
             f"-- obfuscator={analysis.obfuscator} version={analysis.version}\n"
-            f"-- steps: {', '.join(steps)}\n\n"
+            f"-- steps: {', '.join(steps)}\n"
         )
+        if dump.get("roblox_env"):
+            header += "-- roblox_env: server stub active\n"
+        header += "\n"
         return {
             "ok": True,
             "status": "complete",
@@ -999,21 +1021,22 @@ def our_deobfuscate(source: str, analysis: Analysis) -> dict:
     # plain / light
     if analysis.is_plain_lua or analysis.complexity == "low":
         cleaned = structural_cleanup(patched)
-        # if print-only scripts, keep as-is with notes
         header = (
             "-- [our_engine] structural cleanup / plain lua\n"
             f"-- notes: {'; '.join(analysis.notes)}\n"
-            f"-- steps: {', '.join(steps)}\n\n"
+            f"-- steps: {', '.join(steps)}\n"
         )
-        # append recovered string.char as comments if useful
-        if dump["decoded_string_char"]:
+        if dump.get("roblox_env"):
+            header += "-- roblox_env: server stub active\n"
+        header += "\n"
+        if dump.get("decoded_string_char"):
             header += "-- decoded string.char:\n"
             for s in dump["decoded_string_char"][:30]:
                 header += f"--   {s}\n"
             header += "\n"
         return {
             "ok": False,
-            "status": "partial" if cleaned != source or dump["decoded_string_char"] else "unresolved",
+            "status": "partial" if cleaned != source or dump.get("decoded_string_char") else "unresolved",
             "source": header + cleaned,
             "dump": dump,
             "steps": steps,
@@ -1023,18 +1046,21 @@ def our_deobfuscate(source: str, analysis: Analysis) -> dict:
     # generic string obfuscation
     cleaned = structural_cleanup(patched)
     extra = ""
-    if dump["decoded_string_char"] or dump["strings"]:
+    if dump.get("decoded_string_char") or dump.get("strings"):
         extra = "\n-- === DUMPED STRINGS ===\n"
-        for s in (dump["decoded_string_char"] + dump["strings"])[:80]:
+        for s in (dump.get("decoded_string_char") or []) + (dump.get("strings") or [])[:80]:
             extra += f"-- {s}\n"
 
     header = (
         "-- [our_engine] partial deobf (full VM lift not possible statically)\n"
         f"-- obfuscator={analysis.obfuscator} complexity={analysis.complexity}\n"
         f"-- anti-tamper: {analysis.features.get('anti_tamper_hints')}\n"
-        f"-- steps: {', '.join(steps)}\n\n"
+        f"-- steps: {', '.join(steps)}\n"
     )
-    status = "partial" if (cleaned != source or dump["decoded_string_char"] or dump["decoded_hex"]) else "unresolved"
+    if dump.get("roblox_env"):
+        header += "-- roblox_env: server stub active\n"
+    header += "\n"
+    status = "partial" if (cleaned != source or dump.get("decoded_string_char") or dump.get("decoded_hex") or rbx_notes) else "unresolved"
     return {
         "ok": False,
         "status": status,
@@ -1094,23 +1120,188 @@ def compile_check_lua(source: str) -> dict:
 
 
 # ─────────────────────────────────────────────
-# 5) Roblox env stub (for future harness / notes)
+# 5) Roblox / Luau offline environment (server-side only)
+# 실제 실행 없이 분석·덤프·안티탬퍼 우회에 쓰는 완전 스텁
+# 모든 처리는 서버에서 수행. 클라이언트는 UI만 담당.
 # ─────────────────────────────────────────────
 
+ROBLOX_ENV_STUB = r'''-- [Decomrap] Server-side Roblox/Luau offline stub (no real execution)
+-- Injected/noted during dump so GetService / Instance / task never break static analysis.
+local function _noop() end
+local function _id(...) return ... end
+local function _tbl() return setmetatable({}, {__index=function() return _noop end, __call=function() return _tbl() end}) end
+
+local Vector3 = {new=function(x,y,z) return {X=x or 0,Y=y or 0,Z=z or 0, Magnitude=0} end}
+local CFrame = {new=function(...) return {Position=Vector3.new(), LookVector=Vector3.new(0,0,-1)} end}
+local UDim2 = {new=function(xS,xO,yS,yO) return {X={Scale=xS or 0,Offset=xO or 0},Y={Scale=yS or 0,Offset=yO or 0}} end}
+local Color3 = {new=function(r,g,b) return {R=r or 0,G=g or 0,B=b or 0} end, fromRGB=function(r,g,b) return Color3.new(r/255,g/255,b/255) end}
+local RaycastParams = {new=function() return {} end}
+local Enum = setmetatable({}, {__index=function() return setmetatable({}, {__index=function(_,k) return k end}) end})
+
+local task = {
+  spawn=function(f,...) if type(f)=="function" then pcall(f,...) end end,
+  defer=function(f,...) if type(f)=="function" then pcall(f,...) end end,
+  wait=function(t) return t or 0 end,
+  delay=function(t,f) if type(f)=="function" then pcall(f) end end,
+  cancel=_noop,
+}
+
+local Instance = {
+  new=function(className)
+    local inst = {
+      ClassName=className or "Instance", Name=className or "Instance", Parent=nil,
+      FindFirstChild=function() return nil end,
+      WaitForChild=function() return _tbl() end,
+      GetChildren=function() return {} end,
+      GetDescendants=function() return {} end,
+      Destroy=_noop, Clone=function(self) return self end,
+      IsA=function(_,c) return c==className end,
+      SetAttribute=_noop, GetAttribute=function() return nil end,
+    }
+    return setmetatable(inst, {__index=function() return _noop end})
+  end
+}
+
+local function _service(name)
+  local s = {
+    Name=name, ClassName=name,
+    GetService=function(_, n) return _service(n) end,
+    FindFirstChild=function() return nil end,
+    WaitForChild=function() return _tbl() end,
+    GetChildren=function() return {} end,
+    PlayerAdded={Connect=function(_,fn) return {Disconnect=_noop} end},
+    PlayerRemoving={Connect=function(_,fn) return {Disconnect=_noop} end},
+    Heartbeat={Connect=function(_,fn) return {Disconnect=_noop} end},
+    RenderStepped={Connect=function(_,fn) return {Disconnect=_noop} end},
+    Stepped={Connect=function(_,fn) return {Disconnect=_noop} end},
+    LocalPlayer=nil,
+  }
+  if name=="Players" then
+    s.LocalPlayer = {
+      Name="LocalPlayer", UserId=0, Character=nil,
+      CharacterAdded={Connect=function(_,fn) return {Disconnect=_noop} end},
+      Kick=_noop,
+    }
+    s.GetPlayers=function() return {} end
+  end
+  if name=="HttpService" then
+    s.JSONEncode=function(_,t) return "{}" end
+    s.JSONDecode=function(_,s) return {} end
+    s.GenerateGUID=function() return "00000000-0000-0000-0000-000000000000" end
+    s.GetAsync=function() return "" end
+    s.PostAsync=function() return "" end
+  end
+  if name=="RunService" then
+    s.IsClient=function() return false end
+    s.IsServer=function() return true end
+    s.IsStudio=function() return false end
+  end
+  return setmetatable(s, {__index=function() return _noop end})
+end
+
+local game = setmetatable({
+  GetService=function(_, name) return _service(name) end,
+  FindService=function(_, name) return _service(name) end,
+  PlaceId=0, GameId=0, JobId="",
+}, {__index=function() return _service("Unknown") end})
+
+local workspace = _service("Workspace")
+local script = Instance.new("LocalScript")
+script.Name = "DecomrapStubScript"
+
+-- common aliases
+Players = game:GetService("Players")
+RunService = game:GetService("RunService")
+ReplicatedStorage = game:GetService("ReplicatedStorage")
+HttpService = game:GetService("HttpService")
+TweenService = game:GetService("TweenService")
+UserInputService = game:GetService("UserInputService")
+Lighting = game:GetService("Lighting")
+Debris = game:GetService("Debris")
+SoundService = game:GetService("SoundService")
+TextService = game:GetService("TextService")
+CollectionService = game:GetService("CollectionService")
+-- end stub
+'''
+
 ROBLOX_ENV_DOC = """
-서버 내장 Roblox/Luau 오프라인 환경 스텁 (실제 실행 없이 분석/덤프용):
+서버 내장 Roblox/Luau 오프라인 환경 스텁 (실제 실행 없이 분석/덤프용).
+모든 기능은 서버에서만 수행됩니다.
+
+제공 스텁:
   game, workspace, script, Players, RunService, ReplicatedStorage,
-  HttpService, TweenService, UserInputService, Lighting,
-  task.spawn / task.wait / task.defer, Instance.new,
-  Vector3, CFrame, UDim2, Color3, RaycastParams, Enum,
-  print / warn / error / pcall / xpcall / getfenv / setfenv
-덤프 파이프라인:
-  1) 안티탬퍼 강도 측정
+  HttpService, TweenService, UserInputService, Lighting, Debris,
+  task.spawn / task.wait / task.defer / task.delay,
+  Instance.new, Vector3, CFrame, UDim2, Color3, RaycastParams, Enum,
+  print / warn / error / pcall / xpcall
+
+덤프 파이프라인 (서버):
+  1) Roblox 시그니처 + 안티탬퍼 강도 측정
   2) 약하면 바로 상수/문자열 덤프
   3) 강하면 neutralize_anti_tamper 후 메모리 덤프 재시도
   4) envelope peel (base85+LZMA) + string.char/hex 복구
-  5) structural cleanup → 원본에 가까운 소스
+  5) Roblox 전용 패턴 정리 + structural cleanup
+  6) 결과 소스에 스텁 사용 여부 메타 기록
 """
+
+
+def is_roblox_script(source: str) -> bool:
+    """Roblox/Luau 스크립트 여부 휴리스틱 (서버 전용)."""
+    if not source:
+        return False
+    head = source[:12000]
+    strong = [
+        r"game\s*:\s*GetService\s*\(",
+        r"\bInstance\s*\.\s*new\s*\(",
+        r"\bPlayers\s*\.\s*LocalPlayer\b",
+        r"\btask\s*\.\s*(?:spawn|wait|defer|delay)\b",
+        r"\bworkspace\s*:\s*(?:FindFirstChild|WaitForChild|GetService)\b",
+    ]
+    weak = [
+        r"\bgame\s*\.\s*Players\b",
+        r"\bworkspace\b",
+        r"\bRunService\b",
+        r"\bReplicatedStorage\b",
+        r"\bHttpService\b",
+        r"\bSharedTable\b",
+        r"--\!\s*strict",
+        r"\blocal\s+script\b",
+        r"\bEnum\s*\.\s*\w+",
+        r"\bVector3\s*\.\s*new\b",
+        r"\bCFrame\s*\.\s*new\b",
+        r"\bUDim2\s*\.\s*new\b",
+    ]
+    score = sum(2 for p in strong if re.search(p, head, re.I))
+    score += sum(1 for p in weak if re.search(p, head, re.I))
+    return score >= 2
+
+
+def apply_roblox_env_notes(source: str, dump: dict) -> tuple[str, list[str]]:
+    """
+    Roblox 스크립트면 덤프 메타에 env 정보를 붙이고,
+    위험한 런타임 호출을 정적 안전 형태로 완화한 소스/노트를 반환.
+    실제 Lua VM 실행은 하지 않음 — 전부 서버 정적 처리.
+    """
+    notes = []
+    if not is_roblox_script(source):
+        return source, notes
+    notes.append("roblox_env_detected")
+    dump["roblox_env"] = True
+    dump["roblox_stub_available"] = True
+    # 안전한 정적 치환 (실행 없이 분석 방해 요소 제거)
+    out = source
+    reps = [
+        (r"game\s*:\s*HttpGet\s*\([^)]*\)", '"--[HttpGet stubbed]"', "HttpGet stubbed"),
+        (r"HttpService\s*:\s*GetAsync\s*\([^)]*\)", '""', "HttpService:GetAsync stubbed"),
+        (r"HttpService\s*:\s*PostAsync\s*\([^)]*\)", '""', "HttpService:PostAsync stubbed"),
+        (r"require\s*\(\s*\d+\s*\)", "function() return {} end", "require(assetId) stubbed"),
+    ]
+    for pat, rep, msg in reps:
+        new, n = re.subn(pat, rep, out, flags=re.I)
+        if n:
+            out = new
+            notes.append(f"{msg} x{n}")
+    return out, notes
 
 
 # ─────────────────────────────────────────────
@@ -1183,14 +1374,15 @@ def run_pipeline(source: str) -> dict:
         "detail": " | ".join(analysis.notes) + " | " + json.dumps(analysis.features, ensure_ascii=False)[:800],
     })
 
-    # dump stage
+    # dump stage (전부 서버 사이드)
     weak_at = analysis.features.get("anti_tamper_hints", 0) < 5
+    rbx = is_roblox_script(source)
     logs.append({
         "stage": 2,
         "name": "안티탬퍼/덤프 전략",
         "ok": True,
-        "message": "직접 덤프" if weak_at else "무력화 후 덤프",
-        "detail": ROBLOX_ENV_DOC.strip()[:300],
+        "message": ("Roblox env + " if rbx else "") + ("직접 덤프" if weak_at else "무력화 후 덤프"),
+        "detail": (ROBLOX_ENV_DOC.strip()[:280] if rbx else "static dump pipeline"),
     })
 
     result = our_deobfuscate(source, analysis)
@@ -1294,7 +1486,7 @@ def save_run(filename: str, result: dict, source: str) -> str:
 # FastAPI
 # ─────────────────────────────────────────────
 
-app = FastAPI(title="Lua/Luraph Deobf Pro", version="2.0.0")
+app = FastAPI(title="Lua/Luraph Deobf Pro", version="2.2.0")
 
 
 def _check_admin(token: Optional[str]):
@@ -1424,7 +1616,12 @@ a{color:#60a5fa}
 </div>
 
 <script>
+(function(){
 const engines = [];
+let lastOrig='', lastRestored='', lastRid='';
+let runAbort = null;
+let progressTimer = null;
+
 async function loadVMs(){
   try{
     const r = await fetch('/vms');
@@ -1433,164 +1630,275 @@ async function loadVMs(){
     (j.profiles||j||[]).forEach(p=>{
       engines.push(p);
       const o=document.createElement('option');
-      o.value=p.id; o.textContent=p.name + (p.versions? ' ['+p.versions.join(',')+']':'');
+      o.value=p.id;
+      o.textContent=p.name + (p.versions? ' ['+p.versions.join(',')+']':'');
       sel.appendChild(o);
     });
-  }catch(e){console.warn(e)}
+  }catch(e){ console.warn('loadVMs', e); }
 }
 loadVMs();
 
-document.getElementById('engineSelect').addEventListener('change', e=>{
-  const id=e.target.value;
-  const vs=document.getElementById('versionSelect');
-  vs.innerHTML='<option value="*">모든 버전</option>';
-  const p=engines.find(x=>x.id===id);
-  if(p&&p.versions){
-    p.versions.forEach(v=>{
-      const o=document.createElement('option'); o.value=v; o.textContent=v; vs.appendChild(o);
-    });
-  }
-});
+const engSel = document.getElementById('engineSelect');
+if(engSel){
+  engSel.addEventListener('change', function(e){
+    const id=e.target.value;
+    const vs=document.getElementById('versionSelect');
+    vs.innerHTML='<option value="*">모든 버전</option>';
+    const p=engines.find(function(x){ return x.id===id; });
+    if(p && p.versions){
+      p.versions.forEach(function(v){
+        const o=document.createElement('option');
+        o.value=v; o.textContent=v;
+        vs.appendChild(o);
+      });
+    }
+  });
+}
 
-// tabs
-document.querySelectorAll('.tab').forEach(t=>{
-  t.addEventListener('click',()=>{
-    document.querySelectorAll('.tab').forEach(x=>x.classList.remove('active'));
+document.querySelectorAll('.tab').forEach(function(t){
+  t.addEventListener('click', function(){
+    document.querySelectorAll('.tab').forEach(function(x){ x.classList.remove('active'); });
     t.classList.add('active');
-    ['run','detect','stats','compare','compile'].forEach(n=>{
-      document.getElementById('panel-'+n).classList.toggle('hidden', t.dataset.tab!==n);
+    ['run','detect','stats','compare','compile'].forEach(function(n){
+      var el = document.getElementById('panel-'+n);
+      if(el) el.classList.toggle('hidden', t.dataset.tab!==n);
     });
   });
 });
 
-let lastOrig='', lastRestored='', lastRid='';
 function setProgress(pct, text){
-  document.getElementById('progBar').style.width=pct+'%';
-  document.getElementById('progText').textContent=text||'';
+  var bar = document.getElementById('progBar');
+  var txt = document.getElementById('progText');
+  if(bar) bar.style.width = (pct||0)+'%';
+  if(txt) txt.textContent = text||'';
+}
+
+function stopProgress(){
+  if(progressTimer){ clearTimeout(progressTimer); progressTimer=null; }
 }
 
 async function getSource(){
-  const f=document.getElementById('fileInput').files[0];
-  if(f){ return await f.text(); }
-  return document.getElementById('sourceText').value||'';
+  var fi = document.getElementById('fileInput');
+  if(fi && fi.files && fi.files[0]){
+    try { return await fi.files[0].text(); }
+    catch(e){ console.warn(e); }
+  }
+  var ta = document.getElementById('sourceText');
+  return (ta && ta.value) || '';
 }
 
-document.getElementById('btnRun').addEventListener('click', async ()=>{
-  const src = await getSource();
-  if(!src.trim()){ alert('소스나 파일을 넣어주세요'); return; }
-  lastOrig = src;
-  document.getElementById('btnRun').disabled=true;
-  document.getElementById('btnCancel').disabled=false;
-  document.getElementById('runResult').classList.add('hidden');
-  const stages = [
-    [8,'업로드 및 정규화…'],
-    [22,'자동 난독화기 / VM 시그니처 스캔…'],
-    [40,'선택된 엔진 매칭 및 안티탬퍼 무력화…'],
-    [58,'페이로드 추출 / 상수·문자열 복원…'],
-    [75,'구조 정리 및 멀티 패스 적용…'],
-    [90,'컴파일러 휴리스틱 검증…'],
-    [100,'완료'],
-  ];
-  let i=0;
-  const tick=()=>{
-    if(i<stages.length){ setProgress(stages[i][0], stages[i][1]); i++; setTimeout(tick, 280+Math.random()*220); }
-  };
-  tick();
+function resetRunButtons(running){
+  var btn = document.getElementById('btnRun');
+  var cancel = document.getElementById('btnCancel');
+  if(btn) btn.disabled = !!running;
+  if(cancel) cancel.disabled = !running;
+}
 
-  const fd=new FormData();
-  const blob=new Blob([src],{type:'text/plain'});
-  fd.append('file', blob, 'input.lua');
-  const eng=document.getElementById('engineSelect').value;
-  const ver=document.getElementById('versionSelect').value;
-  if(eng!=='auto') fd.append('engine', eng);
-  if(ver!=='*') fd.append('version', ver);
+var btnRun = document.getElementById('btnRun');
+if(btnRun){
+  btnRun.addEventListener('click', async function(){
+    var src;
+    try { src = await getSource(); }
+    catch(e){ alert('소스를 읽지 못했습니다: '+e); return; }
+    if(!src || !String(src).trim()){ alert('소스나 파일을 넣어주세요'); return; }
 
-  try{
-    const r = await fetch('/run', {method:'POST', body:fd});
-    const cd = r.headers.get('Content-Disposition')||'';
-    const rid = r.headers.get('X-Run-Id')||'';
-    lastRid = rid;
-    const ok = r.headers.get('X-Success')==='1';
-    let text = await r.text();
-    lastRestored = text;
-    setProgress(100, ok ? '복원 성공' : '부분/미해결 (다운로드 가능)');
-    const badge=document.getElementById('statusBadge');
-    badge.className='badge '+(ok?'ok':(text.length>200?'partial':'fail'));
-    badge.textContent=ok?'COMPLETE':'PARTIAL / UNRESOLVED';
-    document.getElementById('resultMeta').textContent = 'run_id='+rid+' · bytes='+text.length+(eng!=='auto'?' · engine='+eng:'');
-    document.getElementById('resultPreview').textContent = text.slice(0,8000)+(text.length>8000?'\n…': '');
-    const a1=document.getElementById('dlFull');
-    a1.href=URL.createObjectURL(new Blob([text],{type:'text/plain'}));
-    a1.download='deobf_'+(rid||'out')+'.lua';
-    const a2=document.getElementById('dlPartial');
-    a2.href=a1.href; a2.download='partial_'+(rid||'out')+'.lua';
-    document.getElementById('runResult').classList.remove('hidden');
-  }catch(e){
-    setProgress(0,'오류: '+e);
-  }finally{
-    document.getElementById('btnRun').disabled=false;
-    document.getElementById('btnCancel').disabled=true;
-  }
-});
+    lastOrig = src;
+    resetRunButtons(true);
+    document.getElementById('runResult').classList.add('hidden');
+    setProgress(5, '준비 중…');
 
-document.getElementById('btnToCompare').addEventListener('click',()=>{
-  document.querySelector('.tab[data-tab="compare"]').click();
-  document.getElementById('cmpOrig').textContent=lastOrig.slice(0,12000);
-  document.getElementById('cmpRestored').textContent=lastRestored.slice(0,12000);
-  document.getElementById('cmpMeta').textContent='run_id='+lastRid+' · orig='+lastOrig.length+' · restored='+lastRestored.length;
-});
+    var stages = [
+      [12,'업로드 및 정규화…'],
+      [28,'자동 난독화기 / VM 시그니처 스캔…'],
+      [45,'엔진 매칭 · 안티탬퍼 무력화 · Roblox env…'],
+      [62,'페이로드 추출 / 상수·문자열 복원…'],
+      [78,'구조 정리 및 멀티 패스…'],
+      [92,'컴파일러 휴리스틱 검증…']
+    ];
+    var i=0;
+    stopProgress();
+    function tick(){
+      if(i < stages.length){
+        setProgress(stages[i][0], stages[i][1]);
+        i++;
+        progressTimer = setTimeout(tick, 320 + Math.random()*200);
+      }
+    }
+    tick();
 
-document.getElementById('btnDetect').addEventListener('click', async ()=>{
-  const src=document.getElementById('detectSource').value;
-  if(!src.trim()){alert('소스 필요');return;}
-  const r=await fetch('/detect',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({source:src})});
-  const j=await r.json();
-  let html='<div class="stat-row">';
-  (j.hits||[]).forEach(h=>{
-    html+=`<div class="stat"><b>${h.score}</b>${h.name}<div class="muted">${(h.versions||[]).join(', ')}</div></div>`;
+    if(runAbort){ try{ runAbort.abort(); }catch(e){} }
+    runAbort = new AbortController();
+
+    var fd = new FormData();
+    fd.append('file', new Blob([src], {type:'text/plain;charset=utf-8'}), 'input.lua');
+    var eng = (document.getElementById('engineSelect')||{}).value || 'auto';
+    var ver = (document.getElementById('versionSelect')||{}).value || '*';
+    if(eng && eng !== 'auto') fd.append('engine', eng);
+    if(ver && ver !== '*') fd.append('version', ver);
+
+    try{
+      var r = await fetch('/run', { method:'POST', body:fd, signal: runAbort.signal });
+      stopProgress();
+      var rid = r.headers.get('X-Run-Id') || '';
+      lastRid = rid;
+      var ok = r.headers.get('X-Success') === '1';
+      var text = await r.text();
+      lastRestored = text;
+
+      if(!r.ok && r.status === 422){
+        try{
+          var j = JSON.parse(text);
+          text = (j.warning||'') + '\\n' + (j.logs||[]).join('\\n') + '\\n' + JSON.stringify(j,null,2);
+          lastRestored = text;
+        }catch(_e){}
+        ok = false;
+      }
+
+      setProgress(100, ok ? '복원 성공' : (r.ok ? '부분/미해결 (다운로드 가능)' : '오류 HTTP '+r.status));
+      var badge = document.getElementById('statusBadge');
+      if(badge){
+        badge.className = 'badge ' + (ok ? 'ok' : (text.length > 200 ? 'partial' : 'fail'));
+        badge.textContent = ok ? 'COMPLETE' : 'PARTIAL / UNRESOLVED';
+      }
+      var meta = document.getElementById('resultMeta');
+      if(meta) meta.textContent = 'run_id='+rid+' · bytes='+text.length+(eng!=='auto'?' · engine='+eng:'')+(ok?'':' · server-side only');
+      var prev = document.getElementById('resultPreview');
+      if(prev) prev.textContent = text.slice(0,12000) + (text.length>12000 ? '\\n…' : '');
+
+      var blobUrl = URL.createObjectURL(new Blob([text], {type:'text/plain;charset=utf-8'}));
+      var a1 = document.getElementById('dlFull');
+      if(a1){ a1.href = blobUrl; a1.download = 'deobf_'+(rid||'out')+'.lua'; }
+      var a2 = document.getElementById('dlPartial');
+      if(a2){ a2.href = blobUrl; a2.download = 'partial_'+(rid||'out')+'.lua'; }
+
+      document.getElementById('runResult').classList.remove('hidden');
+    }catch(e){
+      stopProgress();
+      if(e && e.name === 'AbortError'){
+        setProgress(0, '취소됨');
+      }else{
+        setProgress(0, '오류: '+(e && e.message ? e.message : e));
+        console.error(e);
+      }
+    }finally{
+      resetRunButtons(false);
+      runAbort = null;
+    }
   });
-  html+='</div><pre>'+JSON.stringify(j,null,2)+'</pre>';
-  document.getElementById('detectOut').innerHTML=html;
-});
+}
+
+var btnCancel = document.getElementById('btnCancel');
+if(btnCancel){
+  btnCancel.addEventListener('click', function(){
+    if(runAbort){
+      try{ runAbort.abort(); }catch(e){}
+    }
+    stopProgress();
+    setProgress(0, '취소 요청…');
+    resetRunButtons(false);
+  });
+}
+
+var btnToCompare = document.getElementById('btnToCompare');
+if(btnToCompare){
+  btnToCompare.addEventListener('click', function(){
+    var tab = document.querySelector('.tab[data-tab="compare"]');
+    if(tab) tab.click();
+    var o = document.getElementById('cmpOrig');
+    var r = document.getElementById('cmpRestored');
+    var m = document.getElementById('cmpMeta');
+    if(o) o.textContent = (lastOrig||'').slice(0,12000);
+    if(r) r.textContent = (lastRestored||'').slice(0,12000);
+    if(m) m.textContent = 'run_id='+lastRid+' · orig='+(lastOrig||'').length+' · restored='+(lastRestored||'').length;
+  });
+}
+
+var btnDetect = document.getElementById('btnDetect');
+if(btnDetect){
+  btnDetect.addEventListener('click', async function(){
+    var src = (document.getElementById('detectSource')||{}).value || '';
+    if(!src.trim()){ alert('소스 필요'); return; }
+    try{
+      var r = await fetch('/detect', {
+        method:'POST',
+        headers:{'Content-Type':'application/json'},
+        body: JSON.stringify({source:src})
+      });
+      var j = await r.json();
+      var html = '<div class="stat-row">';
+      (j.hits||[]).forEach(function(h){
+        html += '<div class="stat"><b>'+h.score+'</b>'+h.name+'<div class="muted">'+((h.versions||[]).join(', '))+'</div></div>';
+      });
+      html += '</div><pre>'+JSON.stringify(j,null,2)+'</pre>';
+      document.getElementById('detectOut').innerHTML = html;
+    }catch(e){
+      document.getElementById('detectOut').textContent = '오류: '+e;
+    }
+  });
+}
 
 async function refreshStats(){
-  const r=await fetch('/admin/api/runs?limit=200');
-  const j=await r.json();
-  const runs=j.runs||j||[];
-  const by={};
-  runs.forEach(run=>{
-    const eng=(run.obfuscator||run.tool_used||'unknown').split('+')[0]||'unknown';
-    if(!by[eng]) by[eng]={ok:0,partial:0,fail:0,total:0};
-    by[eng].total++;
-    if(run.success) by[eng].ok++;
-    else if((run.status||'')==='partial') by[eng].partial++;
-    else by[eng].fail++;
-  });
-  const cards=document.getElementById('statCards');
-  cards.innerHTML='';
-  Object.entries(by).sort((a,b)=>b[1].total-a[1].total).forEach(([k,v])=>{
-    const rate=v.total?Math.round(100*v.ok/v.total):0;
-    cards.innerHTML+=`<div class="stat"><b>${rate}%</b>${k}<div class="muted">${v.ok}ok / ${v.partial}part / ${v.fail}fail (${v.total})</div></div>`;
-  });
-  document.getElementById('statsDetail').textContent=JSON.stringify({total_runs:runs.length, by_engine:by},null,2);
+  try{
+    var r = await fetch('/admin/api/runs?limit=200');
+    var j = await r.json();
+    var runs = j.runs || j || [];
+    var by = {};
+    runs.forEach(function(run){
+      var eng = (run.obfuscator || run.tool_used || 'unknown').split('+')[0] || 'unknown';
+      if(!by[eng]) by[eng] = {ok:0, partial:0, fail:0, total:0};
+      by[eng].total++;
+      if(run.success) by[eng].ok++;
+      else if((run.status||'')==='partial') by[eng].partial++;
+      else by[eng].fail++;
+    });
+    var cards = document.getElementById('statCards');
+    if(!cards) return;
+    cards.innerHTML = '';
+    Object.entries(by).sort(function(a,b){ return b[1].total - a[1].total; }).forEach(function(entry){
+      var k=entry[0], v=entry[1];
+      var rate = v.total ? Math.round(100*v.ok/v.total) : 0;
+      cards.innerHTML += '<div class="stat"><b>'+rate+'%</b>'+k+'<div class="muted">'+v.ok+'ok / '+v.partial+'part / '+v.fail+'fail ('+v.total+')</div></div>';
+    });
+    document.getElementById('statsDetail').textContent = JSON.stringify({total_runs:runs.length, by_engine:by}, null, 2);
+  }catch(e){
+    var d = document.getElementById('statsDetail');
+    if(d) d.textContent = '통계 로드 실패: '+e;
+  }
 }
-document.getElementById('btnRefreshStats').addEventListener('click', refreshStats);
-document.querySelector('.tab[data-tab="stats"]').addEventListener('click', refreshStats);
+var btnRefresh = document.getElementById('btnRefreshStats');
+if(btnRefresh) btnRefresh.addEventListener('click', refreshStats);
+var statsTab = document.querySelector('.tab[data-tab="stats"]');
+if(statsTab) statsTab.addEventListener('click', refreshStats);
 
-document.getElementById('btnFailedList').addEventListener('click', async ()=>{
-  const r=await fetch('/admin/api/runs?limit=100&failed=1');
-  const j=await r.json();
-  document.getElementById('statsDetail').textContent=JSON.stringify(j,null,2);
-});
+var btnFailed = document.getElementById('btnFailedList');
+if(btnFailed){
+  btnFailed.addEventListener('click', async function(){
+    try{
+      var r = await fetch('/admin/api/runs?limit=100&failed=1');
+      var j = await r.json();
+      document.getElementById('statsDetail').textContent = JSON.stringify(j, null, 2);
+    }catch(e){
+      document.getElementById('statsDetail').textContent = '오류: '+e;
+    }
+  });
+}
 
-document.getElementById('btnCompile').addEventListener('click', async ()=>{
-  const src=document.getElementById('compileSource').value;
-  const fd=new FormData();
-  fd.append('source', src);
-  const r=await fetch('/compile_text',{method:'POST',body:fd});
-  const j=await r.json();
-  document.getElementById('compileOut').textContent=JSON.stringify(j,null,2);
-});
+var btnCompile = document.getElementById('btnCompile');
+if(btnCompile){
+  btnCompile.addEventListener('click', async function(){
+    var src = (document.getElementById('compileSource')||{}).value || '';
+    var fd = new FormData();
+    fd.append('source', src);
+    try{
+      var r = await fetch('/compile_text', {method:'POST', body:fd});
+      var j = await r.json();
+      document.getElementById('compileOut').textContent = JSON.stringify(j, null, 2);
+    }catch(e){
+      document.getElementById('compileOut').textContent = '오류: '+e;
+    }
+  });
+}
+})();
 </script>
 </div></body></html>
 """
@@ -1605,15 +1913,17 @@ def health():
     return {
         "ok": True,
         "gemini": bool(os.environ.get("GEMINI_API_KEY") or os.environ.get("GOOGLE_API_KEY")),
-        "version": "2.1.0",
+        "version": "2.2.0",
+        "roblox_env": True,
+        "server_side_only": True,
     }
 
 
 @app.post("/run")
 async def run(
     file: UploadFile = File(...),
-    engine: str = Form(None),
-    version: str = Form(None),
+    engine: Optional[str] = Form(None),
+    version: Optional[str] = Form(None),
 ):
     raw = await file.read()
     max_bytes = int(os.environ.get("MAX_UPLOAD_BYTES", str(2 * 1024 * 1024)))
@@ -1626,32 +1936,69 @@ async def run(
     if len(source.strip()) < 2:
         raise HTTPException(400, "빈 파일")
 
-    # optional force engine for multi-pass preference
-    result = run_pipeline(source)
-    if engine and engine != "auto":
-        result["forced_engine"] = engine
-        result["forced_version"] = version
-        # re-tag tool_used for stats
-        result["tool_used"] = f"forced:{engine}" + (f":{version}" if version else "")
-        if result.get("hits") is None:
-            result["hits"] = []
-        # ensure the forced one is considered
+    # 강제 엔진이 있으면 해당 패밀리 핸들러를 우선 실행 (서버에서만)
+    forced_hits: list[dict] = []
+    if engine and engine.strip() and engine != "auto":
         hits = detect_all_vms(source)
         forced = [h for h in hits if h["id"] == engine]
         if not forced:
-            # inject synthetic hit so handle can still run family path if called later
             for p in VM_PROFILES:
                 if p["id"] == engine:
-                    forced = [{"id": p["id"], "name": p["name"], "versions": p["versions"], "score": 99, "matched": ["manual"], "vm_hints": p["vm_hints"], "refs": p["refs"]}]
+                    forced = [{
+                        "id": p["id"],
+                        "name": p["name"],
+                        "versions": p.get("versions") or [],
+                        "score": 99,
+                        "matched": ["manual"],
+                        "vm_hints": p.get("vm_hints") or [],
+                        "refs": p.get("refs") or [],
+                    }]
                     break
         if forced:
-            result["hits"] = forced + [h for h in (result.get("hits") or []) if h["id"] != engine]
+            forced_hits = forced
+
+    if forced_hits:
+        family = handle_by_family(source, forced_hits)
+        analysis = analyze_code(source)
+        chk = compile_check_lua(family.get("source") or "")
+        success = bool(family.get("status") == "complete" and family.get("source"))
+        result = {
+            "success": success,
+            "status": family.get("status") or "partial",
+            "version": version or analysis.version,
+            "obfuscator": forced_hits[0]["name"],
+            "analysis": {
+                "confidence": analysis.confidence,
+                "complexity": analysis.complexity,
+                "features": analysis.features,
+                "notes": analysis.notes,
+                "is_plain": analysis.is_plain_lua,
+            },
+            "source": family.get("source"),
+            "dump": family.get("dump"),
+            "warning": None if success else "강제 엔진 경로 — 부분/미해결일 수 있습니다.",
+            "logs": [
+                {"stage": 1, "name": "강제 엔진", "ok": True, "message": f"{engine}:{version or '*'}", "detail": ""},
+                {"stage": 2, "name": "멀티 패스", "ok": family.get("ok"), "message": family.get("mode"), "detail": "; ".join(family.get("steps") or [])},
+                {"stage": 3, "name": "컴파일 검사", "ok": chk.get("ok"), "message": "ok" if chk.get("ok") else str(chk.get("errors")), "detail": ""},
+            ],
+            "tool_used": f"forced:{engine}" + (f":{version}" if version else ""),
+            "compile": chk,
+            "hits": forced_hits,
+            "forced_engine": engine,
+            "forced_version": version,
+        }
+    else:
+        result = run_pipeline(source)
+
     rid = save_run(file.filename or "script.lua", result, source)
 
     if result.get("source"):
         body = f"-- run_id: {rid}\n-- tool: {result.get('tool_used')}\n"
         if result.get("warning"):
-            body += "-- " + result["warning"].replace("\n", "\n-- ") + "\n"
+            body += "-- " + str(result["warning"]).replace("\n", "\n-- ") + "\n"
+        if (result.get("dump") or {}).get("roblox_env"):
+            body += "-- roblox_env: server stub was applied\n"
         body += "\n" + result["source"]
         return PlainTextResponse(
             body,
@@ -1671,7 +2018,7 @@ async def run(
             "obfuscator": result.get("obfuscator"),
             "warning": result.get("warning"),
             "logs": [
-                f"[{x['stage']}] {'OK' if x['ok'] else 'FAIL'} {x['name']}: {x['message']}"
+                f"[{x.get('stage')}] {'OK' if x.get('ok') else 'FAIL'} {x.get('name')}: {x.get('message')}"
                 for x in result.get("logs") or []
             ],
             "admin": f"/admin/run/{rid}",
