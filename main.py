@@ -1,13 +1,13 @@
 # -*- coding: utf-8 -*-
 """
-Luraph / Lua Deobfuscator Pro — single file for Render
-자체 엔진 + Gemini 보완 + 컴파일 + 덤프/안티탬퍼 우회 시도
+Decomrap v3 — Lua / Luau / Roblox deobfuscator (single file, Render ready)
 
-Env:
-  GEMINI_API_KEY or GOOGLE_API_KEY
-  GEMINI_MODEL (default gemini-2.0-flash)
-  ADMIN_TOKEN
-  DATA_DIR (default /tmp/luraph_runs)
+복원 방식: 실제 Lua 런타임(lupa)에서 샌드박스 실행 → loadstring 레이어 / print / API 호출 /
+복호화 문자열 덤프 → 실제 Lua 컴파일러로 검증 → 포맷.
+
+Env (all optional):
+  ADMIN_TOKEN, DATA_DIR (default /tmp/luraph_runs), MAX_UPLOAD_BYTES,
+  SANDBOX_TIMEOUT (sec, default 8), DECOMRAP_LUA = lupa | ctypes | luajit
 """
 from __future__ import annotations
 
@@ -24,14 +24,1750 @@ import threading
 import time
 import traceback
 import uuid
-import urllib.error
-import urllib.request
+import subprocess
+import sys
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Optional
 
 from fastapi import FastAPI, File, Form, HTTPException, Query, UploadFile, Request
 from fastapi.responses import HTMLResponse, JSONResponse, PlainTextResponse
+from fastapi.concurrency import run_in_threadpool
+
+
+# ═════════════════════════════════════════════
+# Real-Lua engine (embedded: sandbox, worker, tokenizer)
+# ═════════════════════════════════════════════
+SANDBOX_LUA = r'''-- Decomrap sandbox v3
+-- Runs a (possibly obfuscated / VM-protected) Lua or Roblox script inside a
+-- fake Roblox environment and records what it really does:
+--   * every load/loadstring layer (unpacked payloads)
+--   * print / warn output
+--   * every call on game/workspace/Instance/... (rendered back as Lua source)
+--   * decrypted strings (string.char / gsub / table.concat results)
+-- Host passes globals: __SRC, __EXTRA (comma list of extra proxy globals),
+-- __TIMEOUT (seconds).  The chunk returns one JSON string.
+-- Written to be compatible with Lua 5.1/LuaJIT and 5.2-5.4.
+
+local _G0 = _G
+local R = {}
+for _, k in ipairs({"load", "loadstring", "pcall", "xpcall", "error", "select", "type", "tostring",
+  "tonumber", "pairs", "ipairs", "next", "rawget", "rawset", "rawequal", "rawlen", "setmetatable",
+  "getmetatable", "assert", "collectgarbage", "setfenv", "getfenv", "unpack"}) do
+  R[k] = _G0[k]
+end
+local string, table, math, os, coroutine, debug = string, table, math, os, coroutine, debug
+local utf8 = rawget(_G0, "utf8")
+local unpack = table.unpack or R.unpack
+local sfmt, ssub, sbyte, schar, sgsub, sfind, smatch, srep, sgmatch =
+  string.format, string.sub, string.byte, string.char, string.gsub, string.find, string.match, string.rep, string.gmatch
+local sreverse, slen = string.reverse, string.len
+local tconcat = table.concat
+local clock = os.clock
+local mtype = math.type
+
+local SRC = __SRC
+local TIMEOUT = tonumber(__TIMEOUT) or 8
+local EXTRA = {}
+for name in sgmatch(__EXTRA or "", "[^,]+") do EXTRA[name] = true end
+
+local LOOPBREAK, BREAK = {}, {}
+local DEAD = false
+
+local function pack(...) return { n = select("#", ...), ... } end
+
+-- ───────────────────────── JSON ─────────────────────────
+local function jstr(s)
+  return '"' .. sgsub(s, '[%c"\\\128-\255]', function(c)
+    if c == '"' then return '\\"' elseif c == "\\" then return "\\\\" end
+    return sfmt("\\u%04x", sbyte(c))
+  end) .. '"'
+end
+local function jenc(v)
+  local t = type(v)
+  if t == "nil" then return "null"
+  elseif t == "boolean" then return v and "true" or "false"
+  elseif t == "number" then
+    if v ~= v or v == math.huge or v == -math.huge then return "0" end
+    if v == math.floor(v) and v > -1e15 and v < 1e15 then return sfmt("%d", v) end
+    return sfmt("%.14g", v)
+  elseif t == "string" then return jstr(v)
+  elseif t == "table" then
+    local n = #v
+    if n > 0 or R.next(v) == nil then
+      local p = {}
+      for i = 1, n do p[i] = jenc(v[i]) end
+      return "[" .. tconcat(p, ",") .. "]"
+    end
+    local p = {}
+    for k, val in R.next, v do
+      if type(k) == "string" then p[#p + 1] = jstr(k) .. ":" .. jenc(val) end
+    end
+    return "{" .. tconcat(p, ",") .. "}"
+  end
+  return "null"
+end
+
+-- ───────────────────────── helpers ─────────────────────────
+local KW = {}
+for w in sgmatch("and break do else elseif end false for function goto if in local nil not or repeat return then true until while", "%a+") do KW[w] = true end
+local function isident(s)
+  return type(s) == "string" and smatch(s, "^[%a_][%w_]*$") ~= nil and not KW[s]
+end
+
+local function lload(src, name, env, mode)
+  if R.setfenv then
+    local f, e = R.loadstring(src, name)
+    if f then R.setfenv(f, env) end
+    return f, e
+  end
+  return R.load(src, name, mode or "t", env)
+end
+
+local function validutf8(s)
+  if utf8 and utf8.len then return utf8.len(s) ~= nil end
+  return false
+end
+
+-- ───────────────────────── state ─────────────────────────
+local EV, CUR, NEV, MAXEV = {}, nil, 0, 20000
+CUR = EV
+local layers, prints, strs, strseen, urls, nstr = {}, {}, {}, {}, {}, 0
+local undef_reads, undef_n = {}, 0
+local DEPTH, WAITS, CB_COUNT, CB_DEPTH = 0, 0, 0, 0
+local PI = setmetatable({}, { __mode = "k" })
+local PMT = {}
+local E = {}
+local GP = {}
+local CF = setmetatable({}, { __mode = "k" })
+
+local function addev(ev)
+  if NEV < MAXEV then
+    NEV = NEV + 1
+    CUR[#CUR + 1] = ev
+  end
+end
+
+local function mkproxy(info)
+  local p = setmetatable({}, PMT)
+  PI[p] = info
+  return p
+end
+
+local function addstr(s)
+  if type(s) ~= "string" then return end
+  local n = #s
+  if n < 3 or n > 600 or nstr >= 4000 or strseen[s] then return end
+  local bad = 0
+  for i = 1, n > 80 and 80 or n do
+    local b = sbyte(s, i)
+    if b < 9 or (b > 13 and b < 32) or b == 127 then bad = bad + 1 end
+  end
+  if bad > 0 then return end
+  strseen[s] = true
+  nstr = nstr + 1
+  strs[nstr] = s
+end
+
+local function tos(v)
+  if type(v) == "number" then
+    if v == math.floor(v) and v > -1e15 and v < 1e15 then return sfmt("%d", v) end
+    return R.tostring(v)
+  end
+  local ok, s = R.pcall(R.tostring, v)
+  return ok and s or "?"
+end
+
+-- ───────────────────────── value rendering ─────────────────────────
+local ser, ex, argstr, fnlit, callexpr, render_events
+
+local function sstr(s)
+  local extra = ""
+  if #s > 300 then extra = sfmt("--[[+%d bytes]]", #s - 300); s = ssub(s, 1, 300) end
+  local pat = validutf8(s) and '[%c"\\\127]' or '[%c"\\\127-\255]'
+  s = sgsub(s, pat, function(c)
+    if c == "\n" then return "\\n" elseif c == "\r" then return "\\r" elseif c == "\t" then return "\\t"
+    elseif c == '"' then return '\\"' elseif c == "\\" then return "\\\\" end
+    return sfmt("\\%03d", sbyte(c))
+  end)
+  return '"' .. s .. '"' .. extra
+end
+
+ser = function(v, ind, seen, depth)
+  local t = type(v)
+  if t == "string" then return sstr(v)
+  elseif t == "number" then
+    if v ~= v then return "(0/0)" end
+    if v == math.huge then return "math.huge" end
+    if v == -math.huge then return "-math.huge" end
+    if v == math.floor(v) and v > -1e15 and v < 1e15 then return sfmt("%d", v) end
+    local s = sfmt("%.14g", v)
+    if R.tonumber(s) ~= v then s = sfmt("%.17g", v) end
+    return s
+  elseif t == "boolean" or t == "nil" then return R.tostring(v)
+  elseif t == "function" then return "function(...) end --[[fn]]"
+  elseif t == "table" then
+    if PI[v] then return ex(v, ind) end
+    depth = depth or 0
+    seen = seen or {}
+    if seen[v] or depth > 3 then return "{} --[[...]]" end
+    seen[v] = true
+    local parts, n = {}, 0
+    local len = #v
+    for i = 1, len do
+      n = n + 1
+      if n > 24 then parts[#parts + 1] = "--[[...]]"; break end
+      parts[#parts + 1] = ser(v[i], ind, seen, depth + 1)
+    end
+    for k, val in R.next, v do
+      if not (type(k) == "number" and k >= 1 and k <= len and k == math.floor(k)) then
+        n = n + 1
+        if n > 24 then parts[#parts + 1] = "--[[...]]"; break end
+        local ks = isident(k) and k or ("[" .. ser(k, ind, seen, depth + 1) .. "]")
+        parts[#parts + 1] = ks .. " = " .. ser(val, ind, seen, depth + 1)
+      end
+    end
+    seen[v] = nil
+    return "{" .. tconcat(parts, ", ") .. "}"
+  end
+  return "nil --[[" .. t .. "]]"
+end
+
+ex = function(v, ind)
+  ind = ind or ""
+  local info = PI[v]
+  if not info then return ser(v, ind) end
+  if info.var then return info.var end
+  local k = info.kind
+  if k == "global" or k == "param" then return info.name
+  elseif k == "index" then
+    local pe = ex(info.parent, ind)
+    if isident(info.key) then return pe .. "." .. info.key end
+    return pe .. "[" .. ser(info.key, ind) .. "]"
+  elseif k == "call" then return callexpr(info, ind)
+  elseif k == "binop" then return "(" .. ex(info.l, ind) .. " " .. info.op .. " " .. ex(info.r, ind) .. ")"
+  elseif k == "unm" then return "(-" .. ex(info.l, ind) .. ")"
+  end
+  return "nil"
+end
+
+argstr = function(args, from, n, ind, ev)
+  local t = {}
+  for i = from, n do
+    local a = args[i]
+    if type(a) == "function" and ev and ev.cb and ev.cb[i] then
+      t[#t + 1] = fnlit(ev.cb[i], ind)
+    else
+      t[#t + 1] = ser(a, ind)
+    end
+  end
+  return tconcat(t, ", ")
+end
+
+fnlit = function(cb, ind)
+  local ps = {}
+  for j = 1, cb.np do ps[j] = "a" .. j end
+  local body = render_events(cb.events, ind .. "  ")
+  if body == "" then return "function(" .. tconcat(ps, ", ") .. ") end" end
+  return "function(" .. tconcat(ps, ", ") .. ")\n" .. body .. "\n" .. ind .. "end"
+end
+
+callexpr = function(info, ind)
+  local cal = PI[info.callee]
+  if info.method and cal and cal.kind == "index" and isident(cal.key) then
+    return ex(cal.parent, ind) .. ":" .. cal.key .. "(" .. argstr(info.args, 2, info.nargs, ind, info.ev) .. ")"
+  end
+  return ex(info.callee, ind) .. "(" .. argstr(info.args, 1, info.nargs, ind, info.ev) .. ")"
+end
+
+local used_names = {}
+local function mkname(info)
+  local base
+  if info.args then
+    for i = 1, info.nargs or 0 do
+      local s = info.args[i]
+      if type(s) == "string" and #s > 0 and #s <= 24 then
+        local c = sgsub(s, "[^%w_]", "")
+        if c ~= "" and not smatch(c, "^%d") then base = c; break end
+      end
+    end
+  end
+  if not base then
+    local cal = info.callee and PI[info.callee]
+    if cal and cal.kind == "index" and type(cal.key) == "string" then base = cal.key
+    elseif cal and cal.name then base = cal.name
+    else base = "v" end
+    base = sgsub(base, "[^%w_]", "")
+    if base == "" then base = "v" end
+  end
+  if KW[base] or R.rawget(E, base) ~= nil then base = base .. "_" end
+  local n = (used_names[base] or 0) + 1
+  used_names[base] = n
+  return n == 1 and base or (base .. n)
+end
+
+render_events = function(evs, ind)
+  local lines = {}
+  for i = 1, #evs do
+    local ev = evs[i]
+    local line
+    if ev.k == "call" then
+      local info = PI[ev.p]
+      local e = callexpr(info, ind)
+      if (info.uses or 0) > 0 then
+        info.var = mkname(info)
+        line = "local " .. info.var .. " = " .. e
+      else
+        line = e
+      end
+    elseif ev.k == "set" then
+      local key = isident(ev.key) and ("." .. ev.key) or ("[" .. ser(ev.key, ind) .. "]")
+      line = ex(ev.t, ind) .. key .. " = " .. ser(ev.v, ind)
+    elseif ev.k == "stub" then
+      line = ev.name .. "(" .. argstr(ev.args, 1, ev.n, ind, ev) .. ")"
+    end
+    if line then lines[#lines + 1] = ind .. line end
+  end
+  return tconcat(lines, "\n")
+end
+
+-- count how often call-results are referenced → those become `local x = ...`
+local function touch(v)
+  local info = PI[v]
+  if not info then return end
+  local k = info.kind
+  if k == "call" then info.uses = (info.uses or 0) + 1
+  elseif k == "index" then touch(info.parent)
+  elseif k == "binop" then touch(info.l); touch(info.r)
+  elseif k == "unm" then touch(info.l) end
+end
+local function touchargs(args, from, n)
+  for i = from, n do
+    local a = args[i]
+    if type(a) == "table" and PI[a] then touch(a) end
+  end
+end
+local function prepass(evs)
+  for i = 1, #evs do
+    local ev = evs[i]
+    if ev.k == "call" then
+      local info = PI[ev.p]
+      local cal = PI[info.callee]
+      if info.method and cal and cal.kind == "index" then
+        touch(cal.parent); touchargs(info.args, 2, info.nargs)
+      else
+        touch(info.callee); touchargs(info.args, 1, info.nargs)
+      end
+    elseif ev.k == "set" then
+      touch(ev.t)
+      if type(ev.v) == "table" and PI[ev.v] then touch(ev.v) end
+    elseif ev.k == "stub" then
+      touchargs(ev.args, 1, ev.n)
+    end
+    if ev.cb then
+      for _, cb in R.next, ev.cb do prepass(cb.events) end
+    end
+  end
+end
+
+-- ───────────────────────── callbacks ─────────────────────────
+local function run_cb(ev, i, f, args, nargs)
+  if CB_COUNT > 400 or CB_DEPTH > 5 then return end
+  CB_COUNT = CB_COUNT + 1
+  CB_DEPTH = CB_DEPTH + 1
+  local sub = {}
+  ev.cb = ev.cb or {}
+  local cb = { events = sub, np = 0 }
+  ev.cb[i] = cb
+  local saved, savedw = CUR, WAITS
+  CUR = sub
+  WAITS = 0
+  if not args then
+    local np = 0
+    local ok, info = R.pcall(debug.getinfo, f, "u")
+    if ok and type(info) == "table" and type(info.nparams) == "number" then np = info.nparams end
+    if np > 4 then np = 4 end
+    args = {}
+    for j = 1, np do args[j] = mkproxy({ kind = "param", name = "a" .. j }) end
+    nargs = np
+  end
+  cb.np = nargs
+  local ok, err = R.pcall(f, unpack(args, 1, nargs))
+  CUR, WAITS = saved, savedw
+  CB_DEPTH = CB_DEPTH - 1
+  if not ok and err == BREAK then error(BREAK, 0) end
+end
+
+-- ───────────────────────── proxies (Roblox-like objects) ─────────────────────────
+local HTTPGET = { HttpGet = true, HttpGetAsync = true, GetAsync = true, PostAsync = true, HttpPost = true, HttpPostAsync = true }
+
+PMT.__index = function(p, k)
+  if k ~= k then return 0 end
+  local info = PI[p]
+  local ch = info.ch
+  if not ch then ch = {}; info.ch = ch end
+  local c = ch[k]
+  if c == nil then
+    c = mkproxy({ kind = "index", parent = p, key = k })
+    ch[k] = c
+  end
+  return c
+end
+
+PMT.__newindex = function(p, k, v)
+  addev({ k = "set", t = p, key = k, v = v })
+end
+
+PMT.__call = function(p, ...)
+  local info = PI[p]
+  local n = select("#", ...)
+  local args = { ... }
+  local method = false
+  if info.kind == "index" and n >= 1 and R.rawequal(args[1], info.parent) then method = true end
+  if method and HTTPGET[info.key] then
+    local u = args[2]
+    if type(u) == "string" then urls[#urls + 1] = u end
+    local res = mkproxy({ kind = "call", callee = p, method = true, nargs = n, args = args })
+    addev({ k = "call", p = res })
+    PI[res].ev = CUR[#CUR]
+    return "-- [decomrap:http-stub] " .. tos(u)
+  end
+  local res = mkproxy({ kind = "call", callee = p, method = method, nargs = n, args = args })
+  local ev = { k = "call", p = res }
+  PI[res].ev = ev
+  addev(ev)
+  for i = 1, n do
+    local a = args[i]
+    if type(a) == "function" then run_cb(ev, i, a) end
+  end
+  return res
+end
+
+local function binop(op)
+  return function(a, b) return mkproxy({ kind = "binop", op = op, l = a, r = b }) end
+end
+PMT.__add, PMT.__sub, PMT.__mul, PMT.__div, PMT.__mod, PMT.__pow =
+  binop("+"), binop("-"), binop("*"), binop("/"), binop("%"), binop("^")
+PMT.__unm = function(a) return mkproxy({ kind = "unm", l = a }) end
+PMT.__concat = function(a, b)
+  return (PI[a] and "Instance" or tos(a)) .. (PI[b] and "Instance" or tos(b))
+end
+PMT.__len = function() return 0 end
+PMT.__lt = function() return false end
+PMT.__le = function() return false end
+PMT.__eq = function() return false end
+PMT.__tostring = function(p)
+  local info = PI[p]
+  return (info and (info.name or (type(info.key) == "string" and info.key))) or "Instance"
+end
+PMT.__pairs = function() return R.next, {}, nil end
+PMT.__metatable = "locked"
+
+local function global_proxy(name)
+  local p = GP[name]
+  if not p then
+    p = mkproxy({ kind = "global", name = name })
+    GP[name] = p
+  end
+  return p
+end
+
+-- ───────────────────────── Lua standard library (sandboxed copies) ─────────────────────────
+local function copy(t)
+  local c = {}
+  for k, v in R.next, t do c[k] = v end
+  return c
+end
+
+local S = copy(string)
+S.char = function(...)
+  local s = schar(...)
+  addstr(s)
+  return s
+end
+S.gsub = function(...)
+  local a, b = sgsub(...)
+  if type(a) == "string" then addstr(a) end
+  return a, b
+end
+S.reverse = function(s)
+  local r = sreverse(s)
+  addstr(r)
+  return r
+end
+S.rep = function(s, n, sep)
+  if type(s) == "string" and type(n) == "number" and #s * n > 50000000 then
+    R.error("not enough memory", 2)
+  end
+  return srep(s, n, sep)
+end
+S.dump = nil
+do
+  local smt = R.getmetatable("")
+  if smt then smt.__index = S end
+end
+
+local T = copy(table)
+T.concat = function(...)
+  local s = tconcat(...)
+  addstr(s)
+  return s
+end
+T.getn = T.getn or function(t) return #t end
+T.unpack = unpack
+T.pack = T.pack or pack
+if not T.foreach then T.foreach = function(t, f) for k, v in R.next, t do local r = f(k, v); if r ~= nil then return r end end end end
+
+local M = copy(math)
+M.pow = M.pow or function(a, b) return a ^ b end
+M.atan2 = M.atan2 or function(y, x) return math.atan(y, x) end
+M.ldexp = M.ldexp or function(m, e) return m * 2 ^ e end
+M.cosh = M.cosh or function(x) return (math.exp(x) + math.exp(-x)) / 2 end
+M.sinh = M.sinh or function(x) return (math.exp(x) - math.exp(-x)) / 2 end
+M.tanh = M.tanh or function(x) local a, b = math.exp(x), math.exp(-x); return (a - b) / (a + b) end
+M.log10 = M.log10 or function(x) return math.log(x, 10) end
+
+local deadline = clock() + TIMEOUT
+local MEMKB = 700 * 1024
+local function hookfn()
+  if clock() > deadline or collectgarbage("count") > MEMKB then
+    DEAD = true
+    error(BREAK, 0)
+  end
+end
+local HOOKN = 20000
+debug.sethook(hookfn, "", HOOKN)
+
+local CO = copy(coroutine)
+local ccreate, cresume = coroutine.create, coroutine.resume
+CO.create = function(f)
+  local co = ccreate(f)
+  debug.sethook(co, hookfn, "", HOOKN)
+  return co
+end
+CO.wrap = function(f)
+  local co = CO.create(f)
+  return function(...)
+    local r = pack(cresume(co, ...))
+    if not r[1] then error(r[2], 0) end
+    return unpack(r, 2, r.n)
+  end
+end
+
+local function fin(ok, ...)
+  if not ok then
+    local e = ...
+    if e == BREAK or e == LOOPBREAK then error(e, 0) end
+  end
+  return ok, ...
+end
+local function sb_pcall(f, ...)
+  if DEAD then error(BREAK, 0) end
+  return fin(R.pcall(f, ...))
+end
+local function sb_xpcall(f, h, ...)
+  if DEAD then error(BREAK, 0) end
+  local a = pack(...)
+  return fin(R.xpcall(function() return f(unpack(a, 1, a.n)) end, function(e)
+    if e == BREAK or e == LOOPBREAK then return e end
+    return h(e)
+  end))
+end
+
+-- bit32 (Luau) on top of whatever the runtime has
+local function mk_bit32()
+  local b = rawget(_G0, "bit32")
+  if b then return copy(b) end
+  local f = R.load and R.load([==[
+    local M = {}
+    local MASK = 0xFFFFFFFF
+    local floor = math.floor
+    local function u(x) return floor(x) & MASK end
+    function M.band(...) local r = MASK for i = 1, select("#", ...) do r = r & u((select(i, ...))) end return r end
+    function M.bor(...) local r = 0 for i = 1, select("#", ...) do r = r | u((select(i, ...))) end return r end
+    function M.bxor(...) local r = 0 for i = 1, select("#", ...) do r = r ~ u((select(i, ...))) end return r end
+    function M.bnot(x) return (~u(x)) & MASK end
+    function M.btest(...) return M.band(...) ~= 0 end
+    function M.lshift(x, n) n = floor(n) if n < 0 then return M.rshift(x, -n) end if n >= 32 then return 0 end return (u(x) << n) & MASK end
+    function M.rshift(x, n) n = floor(n) if n < 0 then return M.lshift(x, -n) end if n >= 32 then return 0 end return u(x) >> n end
+    function M.arshift(x, n)
+      x = u(x) n = floor(n)
+      if n < 0 then return M.lshift(x, -n) end
+      if n >= 32 then return (x & 0x80000000) ~= 0 and MASK or 0 end
+      if (x & 0x80000000) ~= 0 then x = x - 0x100000000 end
+      return (x // (1 << n)) & MASK
+    end
+    function M.lrotate(x, n) x = u(x) n = floor(n) % 32 return ((x << n) | (x >> (32 - n))) & MASK end
+    function M.rrotate(x, n) return M.lrotate(x, -floor(n)) end
+    function M.extract(x, f, w) w = w or 1 return (u(x) >> f) & ((1 << w) - 1) end
+    function M.replace(x, v, f, w) w = w or 1 local m = ((1 << w) - 1) << f return ((u(x) & ~m) | ((u(v) << f) & m)) & MASK end
+    return M
+  ]==])
+  if f then
+    local ok, m = R.pcall(f)
+    if ok and type(m) == "table" then return m end
+  end
+  local bt = rawget(_G0, "bit")
+  if bt then
+    return {
+      band = bt.band, bor = bt.bor, bxor = bt.bxor, bnot = bt.bnot,
+      lshift = bt.lshift, rshift = bt.rshift, arshift = bt.arshift,
+      lrotate = bt.rol, rrotate = bt.ror,
+      btest = function(a, b) return bt.band(a, b) ~= 0 end,
+    }
+  end
+  return {}
+end
+
+-- ───────────────────────── load / loadstring (layer capture) ─────────────────────────
+local function sb_load(chunk, chunkname, mode, env)
+  local src
+  local tc = type(chunk)
+  if tc == "function" then
+    local parts = {}
+    for _ = 1, 100000 do
+      local piece = chunk()
+      if piece == nil or piece == "" then break end
+      parts[#parts + 1] = piece
+    end
+    src = tconcat(parts)
+  elseif tc == "string" then
+    src = chunk
+  elseif tc == "table" and PI[chunk] then
+    addev({ k = "stub", name = "loadstring", args = { chunk }, n = 1 })
+    touch(chunk)
+    return function() return mkproxy({ kind = "call", callee = global_proxy("loadstring"), nargs = 0, args = {} }) end
+  else
+    return nil, "bad argument #1 to 'load' (string expected)"
+  end
+  local isbc = ssub(src, 1, 1) == "\27"
+  local stub = ssub(src, 1, 24) == "-- [decomrap:http-stub] "
+  if not stub and #layers < 60 then
+    layers[#layers + 1] = { src = (#src > 6000000) and ssub(src, 1, 6000000) or src, depth = DEPTH + 1, bytecode = isbc, size = #src }
+  end
+  addev({ k = "stub", name = "loadstring", args = { src }, n = 1 })
+  local cname = type(chunkname) == "string" and chunkname or "=(load)"
+  if type(mode) == "table" and env == nil then env = mode; mode = nil end
+  local fn, err = lload(src, cname, type(env) == "table" and env or E, "bt")
+  if not fn then return nil, err end
+  local mydepth = DEPTH + 1
+  return function(...)
+    local saved = DEPTH
+    DEPTH = mydepth
+    local r = pack(R.pcall(fn, ...))
+    DEPTH = saved
+    if not r[1] then error(r[2], 0) end
+    return unpack(r, 2, r.n)
+  end
+end
+
+-- ───────────────────────── environment ─────────────────────────
+local function logstub(name, ret)
+  local f = function(...)
+    local n = select("#", ...)
+    addev({ k = "stub", name = name, args = { ... }, n = n })
+    if type(ret) == "function" then return ret(...) end
+    return ret
+  end
+  return f
+end
+
+local function callproxy(name)
+  local gp = global_proxy(name)
+  return function(...) return gp(...) end
+end
+
+local function spawner(name, fidx)
+  return function(...)
+    local n = select("#", ...)
+    local args = { ... }
+    local ev = { k = "stub", name = name, args = args, n = n }
+    addev(ev)
+    local f = args[fidx]
+    if type(f) == "function" then
+      local rest = { select(fidx + 1, ...) }
+      run_cb(ev, fidx, f, rest, #rest)
+    end
+    return nil
+  end
+end
+
+local function sb_wait(t)
+  WAITS = WAITS + 1
+  if WAITS > 60 then error(LOOPBREAK, 0) end
+  return t or 0.03
+end
+
+local PROXY_ROOTS = { "game", "workspace", "Workspace", "script", "plugin", "Instance", "Vector3", "Vector2",
+  "CFrame", "Color3", "ColorSequence", "ColorSequenceKeypoint", "NumberRange", "NumberSequence",
+  "NumberSequenceKeypoint", "UDim", "UDim2", "Rect", "Ray", "Region3", "BrickColor", "TweenInfo", "Enum",
+  "Random", "RaycastParams", "OverlapParams", "PhysicalProperties", "Font", "DateTime", "Axes", "Faces",
+  "Drawing", "syn", "Players", "ReplicatedStorage", "RunService", "UserInputService", "TweenService",
+  "HttpService", "Lighting", "Debris", "StarterGui", "CoreGui", "TeleportService", "MarketplaceService" }
+
+do
+  for _, nm in ipairs(PROXY_ROOTS) do E[nm] = global_proxy(nm) end
+  for nm in R.next, EXTRA do
+    if E[nm] == nil then E[nm] = global_proxy(nm) end
+  end
+
+  E._G = E
+  E.shared = E.shared or {}
+  E._VERSION = "Luau"
+  E._ENV = nil
+
+  E.print = function(...)
+    local n = select("#", ...)
+    local parts = {}
+    for i = 1, n do parts[i] = tos((select(i, ...))) end
+    if #prints < 500 then prints[#prints + 1] = tconcat(parts, "\t") end
+    addev({ k = "stub", name = "print", args = { ... }, n = n })
+  end
+  E.warn = function(...)
+    local n = select("#", ...)
+    local parts = {}
+    for i = 1, n do parts[i] = tos((select(i, ...))) end
+    if #prints < 500 then prints[#prints + 1] = "[warn] " .. tconcat(parts, "\t") end
+    addev({ k = "stub", name = "warn", args = { ... }, n = n })
+  end
+  E.error = R.error
+  E.assert = R.assert
+  E.select = R.select
+  E.type = R.type
+  E.typeof = function(v)
+    if PI[v] then return "Instance" end
+    return R.type(v)
+  end
+  E.tostring = tos
+  E.tonumber = R.tonumber
+  E.next = function(t, k)
+    if PI[t] then return nil end
+    return R.next(t, k)
+  end
+  E.pairs = function(t)
+    if PI[t] then return R.next, {}, nil end
+    return R.pairs(t)
+  end
+  E.ipairs = function(t)
+    if PI[t] then return function() return nil end, t, 0 end
+    return R.ipairs(t)
+  end
+  E.rawget, E.rawset, E.rawequal = R.rawget, R.rawset, R.rawequal
+  E.rawlen = R.rawlen or function(t) return #t end
+  E.setmetatable = R.setmetatable
+  E.getmetatable = function(t)
+    if t == E then return nil end
+    if type(t) == "string" then return { __index = S } end
+    return R.getmetatable(t)
+  end
+  E.unpack = unpack
+  E.pcall, E.xpcall = sb_pcall, sb_xpcall
+  E.collectgarbage = function(o)
+    if o == "count" then return collectgarbage("count") end
+    return 0
+  end
+  E.string, E.table, E.math, E.coroutine = S, T, M, CO
+  if utf8 then E.utf8 = copy(utf8) end
+  E.bit32 = mk_bit32()
+  E.bit = rawget(_G0, "bit") or E.bit32
+
+  E.os = {
+    time = os.time, clock = os.clock, date = os.date, difftime = os.difftime,
+    getenv = function() return nil end,
+    exit = function() error(LOOPBREAK, 0) end,
+  }
+  E.tick = function() return os.time() + 0.0 end
+  E.time = function() return os.clock() end
+  E.elapsedTime = E.time
+
+  local function getinfo(f, what)
+    local isf = type(f) == "function"
+    return { source = "=target", short_src = "target", currentline = 1, linedefined = 1, lastlinedefined = 1,
+      what = (isf and CF[f]) and "C" or "Lua", name = "?", namewhat = "", nups = 0, nparams = 0,
+      isvararg = true, istailcall = false, func = isf and f or nil }
+  end
+  E.debug = {
+    traceback = function(m) return tos(m == nil and "" or m) .. "\nstack traceback:\n\t[C]: in ?" end,
+    getinfo = getinfo, sethook = function() end, gethook = function() return nil end,
+    getlocal = function() return nil end, getupvalue = function() return nil end,
+    setupvalue = function() return nil end, getmetatable = function() return nil end,
+    setmetatable = function(o) return o end, upvalueid = function() return nil end,
+  }
+
+  E.getgenv = function() return E end
+  E.getrenv = function() return E end
+  E.getfenv = function() return E end
+  E.setfenv = function(f, env)
+    if type(f) == "function" and R.setfenv then pcall(R.setfenv, f, env)
+    elseif type(f) == "function" and debug.upvaluejoin and debug.getupvalue then
+      local i = 1
+      while true do
+        local n = debug.getupvalue(f, i)
+        if n == nil then break end
+        if n == "_ENV" then debug.upvaluejoin(f, i, function() return env end, 1); break end
+        i = i + 1
+      end
+    end
+    return f
+  end
+  E.loadstring = sb_load
+  E.load = sb_load
+  E.dofile, E.loadfile, E.io, E.package = nil, nil, nil, nil
+  E.newproxy = function() return R.setmetatable({}, {}) end
+
+  E.wait = sb_wait
+  E.delay = spawner("delay", 2)
+  E.spawn = spawner("spawn", 1)
+  E.task = {
+    spawn = spawner("task.spawn", 1), defer = spawner("task.defer", 1), delay = spawner("task.delay", 2),
+    wait = sb_wait, cancel = function() end, synchronize = function() end, desynchronize = function() end,
+  }
+  E.require = callproxy("require")
+
+  -- executor-style helpers (logged; harmless)
+  E.identifyexecutor = function() return "Decomrap", "3.0" end
+  E.getexecutorname = E.identifyexecutor
+  E.checkcaller = function() return true end
+  E.islclosure = function(f) return not CF[f] end
+  E.iscclosure = function(f) return CF[f] == true end
+  E.newcclosure = function(f) return f end
+  E.clonefunction = function(f) return f end
+  E.hookfunction = function(f, h) addev({ k = "stub", name = "hookfunction", args = { f, h }, n = 2 }); return f end
+  E.hookmetamethod = function(o, m, h) addev({ k = "stub", name = "hookmetamethod", args = { o, m, h }, n = 3 }); return function() end end
+  E.getnamecallmethod = function() return "GetService" end
+  E.setreadonly = function() end
+  E.isreadonly = function() return false end
+  E.getrawmetatable = function(t) return R.getmetatable(t) or {} end
+  E.setclipboard = logstub("setclipboard")
+  E.toclipboard = E.setclipboard
+  E.writefile = logstub("writefile")
+  E.appendfile = logstub("appendfile")
+  E.readfile = logstub("readfile", "")
+  E.isfile = logstub("isfile", false)
+  E.isfolder = logstub("isfolder", false)
+  E.makefolder = logstub("makefolder")
+  E.delfile = logstub("delfile")
+  E.listfiles = logstub("listfiles", {})
+  E.queue_on_teleport = logstub("queue_on_teleport")
+  E.setfpscap = logstub("setfpscap")
+  local function httpreq(name)
+    return function(opts)
+      if type(opts) == "table" and type(opts.Url) == "string" then urls[#urls + 1] = opts.Url end
+      addev({ k = "stub", name = name, args = { opts }, n = 1 })
+      return { Body = "", StatusCode = 200, Success = true, StatusMessage = "OK", Headers = {} }
+    end
+  end
+  E.request, E.http_request = httpreq("request"), httpreq("http_request")
+
+  for _, v in R.next, E do
+    if type(v) == "function" then CF[v] = true end
+  end
+end
+
+local env_mt = {
+  __index = function(_, k)
+    if type(k) == "string" and not undef_reads[k] and undef_n < 400 then
+      undef_reads[k] = true
+      undef_n = undef_n + 1
+    end
+    return nil
+  end,
+  __metatable = "locked",
+}
+R.setmetatable(E, env_mt)
+
+-- ───────────────────────── run ─────────────────────────
+local function main()
+  local fn, cerr = lload(SRC, "=target", E, "t")
+  if not fn then
+    debug.sethook()
+    return jenc({ compile_error = tos(cerr) })
+  end
+  local ok, err = R.pcall(fn)
+  debug.sethook()
+  local errstr
+  if not ok then
+    if err == BREAK then errstr = "__TIMEOUT__"
+    elseif err == LOOPBREAK then errstr = nil
+    else errstr = tos(err) end
+  end
+
+  local trace = ""
+  local rok, rres = R.pcall(function()
+    prepass(EV)
+    return render_events(EV, "")
+  end)
+  if rok then trace = rres else trace = "-- trace render failed: " .. tos(rres) end
+
+  local ulist = {}
+  for k in R.next, undef_reads do ulist[#ulist + 1] = k end
+  table.sort(ulist)
+
+  return jenc({
+    ok = ok or err == LOOPBREAK,
+    error = errstr,
+    timeout = DEAD,
+    layers = layers,
+    prints = prints,
+    strings = strs,
+    urls = urls,
+    undefined = ulist,
+    trace = trace,
+    events = NEV,
+    callbacks = CB_COUNT,
+  })
+end
+
+local okm, res = R.pcall(main)
+debug.sethook()
+if okm then return res end
+return jenc({ fatal = tos(res) })
+'''
+
+LUA_RUNNER_SRC = r'''# -*- coding: utf-8 -*-
+"""
+Subprocess worker that talks to a real Lua runtime.
+
+It is executed as:   python -I lua_runner.py   (job JSON on stdin, result JSON on stdout)
+and is always started by luaengine.py with CPU / memory limits, so a hostile or
+looping script can only ever kill this short-lived process.
+
+Backends (first one that works wins, override with DECOMRAP_LUA=lupa|ctypes|luajit):
+  1. lupa  (pip wheel bundles Lua 5.4/5.3)      <- what Render uses
+  2. ctypes on a system liblua5.4 / liblua5.3
+  3. lupa luajit / lua51 / lua52 (closest to Luau semantics, tried last because it is
+     the least tested path)
+"""
+import base64
+import ctypes
+import json
+import os
+import sys
+
+
+
+# ───────────────────────── backends ─────────────────────────
+class CtypesLua:
+    NAMES = (
+        "liblua5.4.so.0", "liblua5.4.so", "liblua.so.5.4", "liblua-5.4.so",
+        "liblua5.3.so.0", "liblua5.3.so", "liblua.so.5.3", "liblua-5.3.so",
+        "liblua5.4.dylib", "liblua.5.4.dylib",
+    )
+
+    def __init__(self):
+        lib = None
+        for n in self.NAMES:
+            try:
+                lib = ctypes.CDLL(n)
+                break
+            except OSError:
+                continue
+        if lib is None:
+            raise RuntimeError("no system liblua 5.3/5.4")
+        P, I, S, SZ = ctypes.c_void_p, ctypes.c_int, ctypes.c_char_p, ctypes.c_size_t
+        lib.luaL_newstate.restype = P
+        lib.luaL_newstate.argtypes = []
+        lib.luaL_openlibs.argtypes = [P]
+        lib.luaL_loadbufferx.argtypes = [P, S, SZ, S, S]
+        lib.luaL_loadbufferx.restype = I
+        lib.lua_pcallk.argtypes = [P, I, I, I, ctypes.c_ssize_t, P]
+        lib.lua_pcallk.restype = I
+        lib.lua_tolstring.argtypes = [P, I, ctypes.POINTER(SZ)]
+        lib.lua_tolstring.restype = P
+        lib.lua_pushlstring.argtypes = [P, S, SZ]
+        lib.lua_pushlstring.restype = P
+        lib.lua_setglobal.argtypes = [P, S]
+        lib.lua_close.argtypes = [P]
+        self.lib = lib
+        self.name = "ctypes"
+
+    def run(self, chunk: bytes, chunkname: bytes, globs: dict):
+        lib = self.lib
+        L = lib.luaL_newstate()
+        if not L:
+            return False, b"luaL_newstate failed"
+        try:
+            lib.luaL_openlibs(L)
+            for k, v in globs.items():
+                lib.lua_pushlstring(L, v, len(v))
+                lib.lua_setglobal(L, k.encode())
+            rc = lib.luaL_loadbufferx(L, chunk, len(chunk), chunkname, None)
+            if rc == 0:
+                rc = lib.lua_pcallk(L, 0, 1, 0, 0, None)
+            ln = ctypes.c_size_t(0)
+            p = lib.lua_tolstring(L, -1, ctypes.byref(ln))
+            out = ctypes.string_at(p, ln.value) if p else b""
+            return rc == 0, out
+        finally:
+            lib.lua_close(L)
+
+
+class LupaLua:
+    def __init__(self, modname: str):
+        import importlib
+
+        mod = importlib.import_module(modname)
+        self.LuaRuntime = mod.LuaRuntime
+        self.name = modname
+
+    def run(self, chunk: bytes, chunkname: bytes, globs: dict):
+        # register_eval/register_builtins=False  → no `python` bridge inside the sandbox
+        lua = self.LuaRuntime(encoding=None, register_eval=False, register_builtins=False,
+                              unpack_returned_tuples=True)
+        g = lua.globals()
+        for k, v in globs.items():
+            g[k.encode()] = v
+        try:
+            res = lua.execute(chunk)
+            if isinstance(res, tuple):
+                res = res[0] if res else b""
+            if isinstance(res, str):
+                res = res.encode("utf-8", "surrogateescape")
+            return True, res if isinstance(res, (bytes, bytearray)) else str(res).encode()
+        except Exception as e:  # LuaError / LuaSyntaxError
+            return False, str(e).encode("utf-8", "replace")
+
+
+def backend_candidates(prefer: str | None):
+    prefer = (prefer or os.environ.get("DECOMRAP_LUA") or "").lower()
+    order = []
+    if prefer == "luajit":
+        order = [("lupa", "lupa.luajit21"), ("lupa", "lupa.lua51"), ("lupa", "lupa.lua54"), ("ctypes", None)]
+    elif prefer == "ctypes":
+        order = [("ctypes", None), ("lupa", "lupa.lua54"), ("lupa", "lupa.lua53")]
+    else:
+        order = [("lupa", "lupa.lua54"), ("lupa", "lupa.lua53"), ("ctypes", None),
+                 ("lupa", "lupa.luajit21"), ("lupa", "lupa.lua51"), ("lupa", "lupa.lua52")]
+    for kind, mod in order:
+        try:
+            yield CtypesLua() if kind == "ctypes" else LupaLua(mod)
+        except Exception:
+            continue
+
+
+# ───────────────────────── Lua snippets for the small ops ─────────────────────────
+COMPILE_LUA = rb"""
+local function esc(s)
+  return '"' .. string.gsub(s, '[%c"\\\128-\255]', function(c)
+    if c == '"' then return '\\"' elseif c == "\\" then return "\\\\" end
+    return string.format("\\u%04x", string.byte(c))
+  end) .. '"'
+end
+local ld = load or loadstring
+local f, e = ld(__SRC, "=src")
+if f then return '{"ok":true,"version":' .. esc(_VERSION) .. '}' end
+return '{"ok":false,"error":' .. esc(tostring(e)) .. ',"version":' .. esc(_VERSION) .. '}'
+"""
+
+EQUIV_LUA = rb"""
+local ld = load or loadstring
+local a, ea = ld(__SRC, "=a")
+local b, eb = ld(__SRC2, "=b")
+if not a or not b then return '{"ok":false,"same":false}' end
+local ok1, da = pcall(string.dump, a, true)
+local ok2, db = pcall(string.dump, b, true)
+if not ok1 or not ok2 then return '{"ok":false,"same":false}' end
+return (da == db) and '{"ok":true,"same":true}' or '{"ok":true,"same":false}'
+"""
+
+PROBE_LUA = rb"""return '{"version":"' .. _VERSION .. '"}'"""
+
+
+def b64(s):
+    return base64.b64decode(s) if s is not None else b""
+
+
+def run_op(be, op: dict):
+    kind = op.get("op")
+    if kind == "compile":
+        ok, out = be.run(COMPILE_LUA, b"=compile", {"__SRC": b64(op["src"])})
+    elif kind == "equiv":
+        ok, out = be.run(EQUIV_LUA, b"=equiv", {"__SRC": b64(op["a"]), "__SRC2": b64(op["b"])})
+    elif kind == "probe":
+        ok, out = be.run(PROBE_LUA, b"=probe", {})
+    elif kind == "sandbox":
+        prelude = b64(op["prelude"])
+        ok, out = be.run(prelude, b"=sandbox", {
+            "__SRC": b64(op["src"]),
+            "__EXTRA": (op.get("extra") or "").encode(),
+            "__TIMEOUT": str(op.get("timeout", 8)).encode(),
+        })
+    else:
+        return {"error": "unknown op"}
+    if not ok:
+        return {"fatal": out.decode("utf-8", "replace")[:2000]}
+    try:
+        return json.loads(out.decode("latin-1"))
+    except Exception as e:
+        return {"fatal": f"bad json from lua: {e}: {out[:200]!r}"}
+
+
+def main():
+    job = json.loads(sys.stdin.buffer.read().decode("utf-8"))
+    ops = job.get("ops") or []
+    last = None
+    for be in backend_candidates(job.get("prefer")):
+        results = []
+        init_failed = False
+        for op in ops:
+            r = run_op(be, op)
+            # a fatal error before the sandbox even started means this backend can't run
+            # our prelude (syntax/version mismatch) → try the next backend
+            if isinstance(r, dict) and r.get("fatal") and op.get("op") == "sandbox":
+                init_failed = True
+                last = r
+                break
+            results.append(r)
+        if init_failed:
+            continue
+        sys.stdout.write(json.dumps({"backend": be.name, "results": results}))
+        return
+    sys.stdout.write(json.dumps({"backend": None, "results": [], "error": "no working Lua backend", "detail": last}))
+
+
+if __name__ == "__main__":
+    main()
+'''
+
+# ─── luatools ───
+
+
+KEYWORDS = {
+    "and", "break", "do", "else", "elseif", "end", "false", "for", "function", "goto", "if", "in",
+    "local", "nil", "not", "or", "repeat", "return", "then", "true", "until", "while",
+}
+
+_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
+_NUM = re.compile(
+    r"0[xX][0-9a-fA-F_]*\.?[0-9a-fA-F_]*(?:[pP][+-]?\d+)?|0[bB][01_]+|(?:\d[\d_]*\.?[\d_]*|\.\d[\d_]*)(?:[eE][+-]?\d+)?"
+)
+_LONG = re.compile(r"\[(=*)\[")
+_OPS3 = ("...", "..=", "//=")
+_OPS2 = ("==", "~=", "<=", ">=", "..", "::", "//", "<<", ">>", "+=", "-=", "*=", "/=", "%=", "^=")
+
+
+class LuaTokenError(Exception):
+    pass
+
+
+def tokenize(s: str) -> list[tuple[str, str]]:
+    """→ list of (kind, text); kinds: name kw num str op comment"""
+    toks: list[tuple[str, str]] = []
+    i, n = 0, len(s)
+    if s.startswith("#!"):
+        j = s.find("\n")
+        i = n if j < 0 else j + 1
+    while i < n:
+        c = s[i]
+        if c in " \t\r\n\f\v":
+            i += 1
+            continue
+        if c == "-" and s.startswith("--", i):
+            m = _LONG.match(s, i + 2)
+            if m:
+                close = "]" + m.group(1) + "]"
+                j = s.find(close, m.end())
+                j = n if j < 0 else j + len(close)
+                toks.append(("comment", s[i:j]))
+                i = j
+            else:
+                j = s.find("\n", i)
+                j = n if j < 0 else j
+                toks.append(("comment", s[i:j].rstrip("\r")))
+                i = j
+            continue
+        if c == "[":
+            m = _LONG.match(s, i)
+            if m:
+                close = "]" + m.group(1) + "]"
+                j = s.find(close, m.end())
+                if j < 0:
+                    raise LuaTokenError("unfinished long string")
+                j += len(close)
+                toks.append(("str", s[i:j]))
+                i = j
+                continue
+        if c == '"' or c == "'":
+            j = i + 1
+            while j < n:
+                d = s[j]
+                if d == "\\":
+                    j += 2
+                    continue
+                if d == c:
+                    break
+                if d == "\n":
+                    raise LuaTokenError("unfinished string")
+                j += 1
+            if j >= n:
+                raise LuaTokenError("unfinished string")
+            toks.append(("str", s[i : j + 1]))
+            i = j + 1
+            continue
+        if c == "`":  # Luau interpolated string – keep opaque
+            j = s.find("`", i + 1)
+            if j < 0:
+                raise LuaTokenError("unfinished backtick string")
+            toks.append(("str", s[i : j + 1]))
+            i = j + 1
+            continue
+        if c.isalpha() or c == "_":
+            m = _NAME.match(s, i)
+            t = m.group(0)
+            toks.append(("kw" if t in KEYWORDS else "name", t))
+            i = m.end()
+            continue
+        if c.isdigit() or (c == "." and i + 1 < n and s[i + 1].isdigit()):
+            m = _NUM.match(s, i)
+            toks.append(("num", m.group(0)))
+            i = m.end()
+            continue
+        t3 = s[i : i + 3]
+        if t3 in _OPS3:
+            toks.append(("op", t3))
+            i += 3
+            continue
+        t2 = s[i : i + 2]
+        if t2 in _OPS2:
+            toks.append(("op", t2))
+            i += 2
+            continue
+        toks.append(("op", c))
+        i += 1
+    return toks
+
+
+# ───────────────────────── joining tokens with sane spacing ─────────────────────────
+_VALUE_END_KW = {"end", "nil", "true", "false"}
+_BLOCK_OPEN_KW = {"do", "then", "else", "repeat"}
+
+
+def _is_value_end(tok) -> bool:
+    k, t = tok
+    if k in ("name", "num", "str"):
+        return True
+    if k == "kw":
+        return t in _VALUE_END_KW
+    if k == "op":
+        return t in (")", "]", "}", "...")
+    return False
+
+
+def _space_between(prev, cur, prev_prev) -> bool:
+    pk, pt = prev
+    ck, ct = cur
+    if pt in ("(", "[", "{", "#", ".", ":", "::") and pk == "op":
+        # `{ x }` style
+        if pt == "{" and ct != "}":
+            return True
+        return False
+    if pk == "op" and pt == "-" or (pk == "op" and pt == "~" ):
+        # unary minus/not-bit: no space unless the previous token made it binary
+        if prev_prev is None or not _is_value_end(prev_prev):
+            return ct in ("-",)
+    if ck == "op" and ct in (")", "]", ",", ";", ".", ":", "::"):
+        return False
+    if ck == "op" and ct == "}":
+        return pt != "{"
+    if ck == "op" and ct in ("(", "[") and (_is_value_end(prev) or (pk == "kw" and pt == "function")):
+        return False
+    if ck == "op" and ct == "{" and (pk in ("name",) or pt in (")", "]")):
+        return False
+    if ck == "str" and pk == "name" and False:
+        return False
+    return True
+
+
+def join_tokens(toks: list[tuple[str, str]]) -> str:
+    out: list[str] = []
+    prev = None
+    prev_prev = None
+    for tk in toks:
+        if prev is not None:
+            if tk[0] == "comment" or prev[0] == "comment":
+                out.append("\n" if prev[0] == "comment" and prev[1].startswith("--") and "\n" not in prev[1][:2] else " ")
+            elif _space_between(prev, tk, prev_prev):
+                out.append(" ")
+        out.append(tk[1])
+        prev_prev, prev = prev, tk
+    return "".join(out)
+
+
+# ───────────────────────── beautifier ─────────────────────────
+class BeautifyError(Exception):
+    pass
+
+
+def beautify(src: str, indent: str = "  ", max_len: int = 1_500_000) -> str:
+    """Re-indent / split statements.  Raises BeautifyError if the block structure is odd."""
+    if len(src) > max_len:
+        raise BeautifyError("too large")
+    toks = tokenize(src)
+    lines: list[str] = []
+    cur: list[tuple[str, str]] = []
+    cur_indent = 0
+    stack: list[str] = []  # '(' '[' '{' 'B'
+    hdr: list[int] = []  # for/while headers waiting for their `do` (value = stack depth)
+    depth = 0  # number of 'B' on stack
+    prev = None
+    expect_params = False
+    param_paren_depth: list[int] = []
+
+    def flush():
+        nonlocal cur
+        if cur:
+            lines.append(indent * cur_indent + join_tokens(cur))
+            cur = []
+
+    def top_is_block():
+        return not stack or stack[-1] == "B"
+
+    def pop_block():
+        nonlocal depth
+        if not stack or stack[-1] != "B":
+            raise BeautifyError("unbalanced block")
+        stack.pop()
+        depth -= 1
+
+    def push_block():
+        nonlocal depth
+        stack.append("B")
+        depth += 1
+
+    after_block_open = False  # force newline before next token
+    for tok in toks:
+        k, t = tok
+        brk = False
+        if top_is_block():
+            if after_block_open:
+                brk = True
+            elif prev is not None:
+                if k == "comment":
+                    brk = True
+                elif k == "kw" and t in ("end", "else", "elseif", "until", "local", "return", "if", "for",
+                                         "while", "repeat", "break", "goto"):
+                    brk = True
+                elif k == "kw" and t == "function":
+                    brk = _is_value_end(prev) or (prev[0] == "kw" and prev[1] in _BLOCK_OPEN_KW) or (
+                        prev == ("op", ";"))
+                elif k == "kw" and t == "do":
+                    brk = not (hdr and hdr[-1] == len(stack))
+                elif k == "name" and (_is_value_end(prev) or (prev[0] == "kw" and prev[1] == "break")):
+                    brk = True
+                elif k == "op" and t == "::" and prev != ("op", "::"):
+                    brk = prev[0] != "name" or True
+                if prev == ("op", ";") or prev[0] == "comment" and prev[1].startswith("--") and not prev[1].startswith("--["):
+                    brk = True
+                if prev[0] == "kw" and prev[1] in ("break",) and k != "kw":
+                    brk = True
+            elif prev is None:
+                brk = False
+        after_block_open = False
+        # dedent before closers
+        if k == "kw" and t in ("end", "until"):
+            if brk or True:
+                flush()
+            pop_block()
+            if hdr and hdr[-1] > len(stack):
+                hdr.pop()
+        elif k == "kw" and t in ("else", "elseif"):
+            flush()
+            pop_block()
+        elif brk:
+            flush()
+
+        if not cur:
+            cur_indent = depth
+        cur.append(tok)
+
+        # bookkeeping
+        if k == "kw":
+            if t in ("for", "while"):
+                hdr.append(len(stack))
+            elif t == "do":
+                if hdr and hdr[-1] == len(stack):
+                    hdr.pop()
+                push_block()
+                after_block_open = True
+            elif t in ("then", "else", "repeat"):
+                push_block()
+                after_block_open = True
+            elif t == "function":
+                expect_params = True
+        elif k == "op":
+            if t in ("(", "[", "{"):
+                if t == "(" and expect_params:
+                    param_paren_depth.append(len(stack))
+                    expect_params = False
+                stack.append(t)
+            elif t in (")", "]", "}"):
+                if not stack or stack[-1] != {")": "(", "]": "[", "}": "{"}[t]:
+                    raise BeautifyError("unbalanced bracket")
+                stack.pop()
+                if t == ")" and param_paren_depth and param_paren_depth[-1] == len(stack):
+                    param_paren_depth.pop()
+                    push_block()
+                    after_block_open = True
+            elif t == ";" and top_is_block():
+                after_block_open = True
+        elif k == "comment" and top_is_block():
+            after_block_open = True
+        if k == "name" and expect_params:
+            expect_params = True  # function name tokens before '('
+        if k == "op" and t in (".", ":") and expect_params:
+            pass
+        prev = tok
+    flush()
+    if stack:
+        raise BeautifyError("unterminated block")
+    return "\n".join(lines) + "\n"
+
+
+# ───────────────────────── Luau → Lua 5.x shim ─────────────────────────
+_COMPOUND = {"+=": "+", "-=": "-", "*=": "*", "/=": "/", "%=": "%", "^=": "^", "..=": "..", "//=": "//"}
+_STMT_KW = {"local", "return", "if", "for", "while", "repeat", "break", "end", "else", "elseif", "until",
+            "goto", "do", "function"}
+
+
+def has_luau_syntax(src: str) -> bool:
+    return bool(re.search(r"(?<![=~<>])(?:\+=|-=|\*=|/=|%=|\^=|\.\.=)|\bcontinue\b|:\s*(?:number|string|boolean|any)\b|`[^`]*\{", src))
+
+
+def luau_to_lua(src: str) -> tuple[str, list[str]]:
+    """Best-effort: compound assignment and `continue`.  Type annotations are not handled."""
+    notes: list[str] = []
+    try:
+        toks = tokenize(src)
+    except LuaTokenError:
+        return src, notes
+    out: list[tuple[str, str]] = []
+    i, n = 0, len(toks)
+
+    # pass 1: compound assignment
+    while i < n:
+        k, t = toks[i]
+        if k == "op" and t in _COMPOUND:
+            j = len(out) - 1
+            while j >= 0:
+                pk, pt = out[j]
+                if pk == "op" and pt == "]":
+                    d = 0
+                    while j >= 0:
+                        if out[j] == ("op", "]"):
+                            d += 1
+                        elif out[j] == ("op", "["):
+                            d -= 1
+                            if d == 0:
+                                break
+                        j -= 1
+                    j -= 1
+                    continue
+                if pk == "name":
+                    if j - 1 >= 0 and out[j - 1] in (("op", "."), ("op", ":")):
+                        j -= 2
+                        continue
+                    break
+                j += 1
+                break
+            start = max(j, 0)
+            lhs = out[start:]
+            # rhs extent
+            m = i + 1
+            depth = 0
+            prev = toks[i]
+            while m < n:
+                mk, mt = toks[m]
+                if mk == "op" and mt in ("(", "[", "{"):
+                    depth += 1
+                elif mk == "op" and mt in (")", "]", "}"):
+                    if depth == 0:
+                        break
+                    depth -= 1
+                elif depth == 0:
+                    if mk == "op" and mt == ";":
+                        break
+                    if mk == "kw" and mt in _STMT_KW - {"function"}:
+                        break
+                    if mk == "kw" and mt == "function" and _is_value_end(prev):
+                        break
+                    if mk == "name" and _is_value_end(prev):
+                        break
+                if mk == "kw" and mt == "function":
+                    # skip whole function literal: find its matching end
+                    d2 = 0
+                    q = m
+                    while q < n:
+                        if toks[q][0] == "kw" and toks[q][1] in ("function", "if", "do", "repeat"):
+                            if not (toks[q][1] == "do" and False):
+                                d2 += 1
+                        if toks[q][0] == "kw" and toks[q][1] in ("end", "until"):
+                            d2 -= 1
+                            if d2 == 0:
+                                break
+                        q += 1
+                    prev = toks[min(q, n - 1)]
+                    m = q + 1
+                    continue
+                prev = toks[m]
+                m += 1
+            rhs = toks[i + 1 : m]
+            del out[start:]
+            out.extend(lhs)
+            out.append(("op", "="))
+            out.extend(lhs)
+            out.append(("op", _COMPOUND[t]))
+            out.append(("op", "("))
+            out.extend(rhs)
+            out.append(("op", ")"))
+            notes.append(f"compound {t}")
+            i = m
+            continue
+        out.append(toks[i])
+        i += 1
+    toks = out
+
+    # pass 2: continue → goto
+    if any(t == ("name", "continue") for t in toks):
+        res: list = []
+        stack: list[dict] = []
+        pending_hdr = 0
+        used = 0
+        for idx, tok in enumerate(toks):
+            k, t = tok
+            if k == "kw":
+                if t in ("for", "while"):
+                    pending_hdr += 1
+                elif t == "do":
+                    if pending_hdr:
+                        pending_hdr -= 1
+                        stack.append({"loop": True, "label": None})
+                    else:
+                        stack.append({"loop": False})
+                elif t in ("function", "if"):
+                    stack.append({"loop": False, "fn": t == "function"})
+                elif t == "repeat":
+                    stack.append({"loop": True, "label": None})
+                elif t in ("end", "until"):
+                    if stack:
+                        b = stack.pop()
+                        if b.get("label"):
+                            res.extend([("op", "::"), ("name", b["label"]), ("op", "::")])
+            elif k == "name" and t == "continue" and not (idx and toks[idx - 1] in (("op", "."), ("op", ":"))):
+                target = None
+                for b in reversed(stack):
+                    if b.get("fn"):
+                        break
+                    if b.get("loop"):
+                        target = b
+                        break
+                if target is not None:
+                    if not target["label"]:
+                        used += 1
+                        target["label"] = f"__continue_{used}"
+                    res.append(("cont", target))
+                    continue
+            res.append(tok)
+        final: list[tuple[str, str]] = []
+        for tok in res:
+            if tok[0] == "cont":
+                final.extend([("kw", "goto"), ("name", tok[1]["label"])])
+            else:
+                final.append(tok)
+        if used:
+            toks = final
+            notes.append("continue→goto")
+    return join_tokens(toks), notes
+
+
+# ───────────────────────── string-literal escape normaliser ─────────────────────────
+_ESC = re.compile(r"\\(?:(\d{1,3})|x([0-9a-fA-F]{2})|u\{([0-9a-fA-F]+)\})")
+
+
+def normalize_escapes(src: str) -> tuple[str, int]:
+    """\\104\\101\\x6c… inside quoted strings → readable characters when printable.
+    Keeps anything that would change the meaning (quotes, backslashes, control bytes)."""
+    try:
+        toks = tokenize(src)
+    except LuaTokenError:
+        return src, 0
+    changed = 0
+    out: list[tuple[str, str]] = []
+    for k, t in toks:
+        if k == "str" and t[:1] in "\"'" and "\\" in t:
+            q = t[0]
+            body = t[1:-1]
+
+            def rep(m):
+                nonlocal changed
+                if m.group(1) is not None:
+                    v = int(m.group(1))
+                elif m.group(2) is not None:
+                    v = int(m.group(2), 16)
+                else:
+                    v = int(m.group(3), 16)
+                if 32 <= v < 127 and chr(v) not in ("\\", '"', "'"):
+                    changed += 1
+                    return chr(v)
+                return m.group(0)
+
+            nb = _ESC.sub(rep, body)
+            # a digit following a rewritten decimal escape could now be glued – only
+            # an issue for \ddd escapes that remain, which we did not touch.
+            t = q + nb + q
+        out.append((k, t))
+    if not changed:
+        return src, 0
+    # rebuild, keeping original token boundaries simple (single space) — caller re-beautifies
+    return join_tokens(out), changed
+
+
+# ───────────────────────── readability metrics ─────────────────────────
+def readability(src: str) -> dict:
+    lines = src.splitlines() or [""]
+    long_lines = sum(1 for ln in lines if len(ln) > 400)
+    idents = re.findall(r"\b[A-Za-z_][A-Za-z0-9_]*\b", src)
+    junk = sum(1 for x in idents if re.fullmatch(r"[Il1O0_]{4,}|_0x[0-9a-fA-F]+|[a-zA-Z]{1,2}\d{3,}", x))
+    total = max(len(idents), 1)
+    esc = len(re.findall(r"\\\d{1,3}|\\x[0-9a-fA-F]{2}", src))
+    score = 1.0
+    score -= min(0.5, long_lines / max(len(lines), 1))
+    score -= min(0.4, junk / total)
+    score -= min(0.2, esc / max(len(src) / 20, 1))
+    return {
+        "score": round(max(score, 0.0), 2),
+        "lines": len(lines),
+        "long_lines": long_lines,
+        "junk_idents": junk,
+        "escapes": esc,
+    }
+
+
+# ─── luaengine ───
+
+_probe_cache: dict = {}
+_probe_lock = threading.Lock()
+
+
+def _limits(cpu_seconds: int, mem_mb: int):
+    def fn():
+        try:
+            import resource
+
+            resource.setrlimit(resource.RLIMIT_CPU, (cpu_seconds, cpu_seconds + 1))
+            resource.setrlimit(resource.RLIMIT_AS, (mem_mb * 1024 * 1024, mem_mb * 1024 * 1024))
+            resource.setrlimit(resource.RLIMIT_FSIZE, (0, 0))
+            resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
+        except Exception:
+            pass
+
+    return fn
+
+
+def _b64(s: str) -> str:
+    return base64.b64encode(s.encode("latin-1", "replace")).decode("ascii")
+
+
+def _call(ops: list[dict], wall: float = 20.0, mem_mb: int = 2600) -> dict:
+    job = json.dumps({"ops": ops})
+    env = {"PATH": os.environ.get("PATH", "/usr/bin:/bin"), "LANG": "C.UTF-8"}
+    if os.environ.get("DECOMRAP_LUA"):
+        env["DECOMRAP_LUA"] = os.environ["DECOMRAP_LUA"]
+    for k in ("LD_LIBRARY_PATH", "VIRTUAL_ENV", "PYTHONPATH", "PYTHONHOME"):
+        if os.environ.get(k):
+            env[k] = os.environ[k]
+    try:
+        p = subprocess.run(
+            [sys.executable, "-I", "-c", LUA_RUNNER_SRC],
+            input=job.encode("utf-8"),
+            capture_output=True,
+            timeout=wall,
+            env=env,
+            cwd="/",
+            preexec_fn=_limits(int(wall) + 2, mem_mb) if os.name == "posix" else None,
+        )
+    except subprocess.TimeoutExpired:
+        return {"backend": None, "results": [], "error": "lua worker wall-clock timeout"}
+    except Exception as e:  # pragma: no cover
+        return {"backend": None, "results": [], "error": f"cannot start lua worker: {e}"}
+    if p.returncode != 0 and not p.stdout:
+        tail = p.stderr.decode("utf-8", "replace")[-400:]
+        return {"backend": None, "results": [], "error": f"lua worker died (rc={p.returncode}) {tail}"}
+    try:
+        return json.loads(p.stdout.decode("utf-8", "replace"))
+    except Exception as e:
+        return {"backend": None, "results": [], "error": f"bad worker output: {e}"}
+
+
+def probe() -> dict:
+    with _probe_lock:
+        if "p" not in _probe_cache:
+            r = _call([{"op": "probe"}], wall=10)
+            res = (r.get("results") or [{}])[0]
+            _probe_cache["p"] = {
+                "available": bool(r.get("backend")),
+                "backend": r.get("backend"),
+                "lua_version": res.get("version"),
+                "error": r.get("error"),
+            }
+        return _probe_cache["p"]
+
+
+def compile_check(src: str, name: str = "src") -> dict:
+    """Real Lua compiler (load) – syntax only, nothing is executed."""
+    r = _call([{"op": "compile", "src": _b64(src)}], wall=15)
+    res = (r.get("results") or [None])[0]
+    if not res or "ok" not in res:
+        return {"ok": None, "error": r.get("error") or (res or {}).get("fatal") or "compiler unavailable",
+                "backend": r.get("backend")}
+    res["backend"] = r.get("backend")
+    return res
+
+
+def same_bytecode(a: str, b: str) -> Optional[bool]:
+    """True when both sources compile to identical stripped bytecode (=whitespace-only change)."""
+    r = _call([{"op": "equiv", "a": _b64(a), "b": _b64(b)}], wall=20)
+    res = (r.get("results") or [None])[0]
+    if not res or not res.get("ok"):
+        return None
+    return bool(res.get("same"))
+
+
+_UNDEF_RE = re.compile(r"attempt to (?:call|index|perform arithmetic on|concatenate|compare|get length of) "
+                       r"a nil value \(global '([A-Za-z_][A-Za-z0-9_]*)'\)")
+
+
+def _fix_str(s):
+    return s
+
+
+def run_sandbox(src: str, timeout: int = 8, max_retries: int = 6) -> dict:
+    """Run `src` in the fake-Roblox sandbox.  If it dies on an undefined global we
+    promote that global to a recording proxy and retry (up to max_retries)."""
+    extra: list[str] = []
+    last: dict = {}
+    attempts = 0
+    for _ in range(max_retries + 1):
+        attempts += 1
+        r = _call([{"op": "sandbox", "prelude": _b64(SANDBOX_LUA), "src": _b64(src), "extra": ",".join(extra), "timeout": timeout}],
+                  wall=timeout + 12)
+        res = (r.get("results") or [None])[0]
+        if res is None:
+            last = {"fatal": r.get("error") or "no result", "backend": r.get("backend")}
+            break
+        res["backend"] = r.get("backend")
+        last = res
+        if res.get("compile_error") or res.get("fatal"):
+            break
+        err = res.get("error") or ""
+        m = _UNDEF_RE.search(err)
+        if m and m.group(1) not in extra and err != "__TIMEOUT__":
+            extra.append(m.group(1))
+            continue
+        break
+    last["attempts"] = attempts
+    last["extra_proxies"] = extra
+    return last
+
 
 # ─────────────────────────────────────────────
 # Data / store
@@ -480,6 +2216,49 @@ VM_PROFILES = [
         "vm_hints": ["Prometheus based free hosted"],
         "weight": 6,
     },
+
+    # ── v3: 20 additional families ──
+    {"id": "luarmor", "name": "Luarmor", "versions": ["loader"], "refs": ["https://github.com/Federal9999/Luarmor"],
+     "patterns": [r"Luarmor|luarmor\.net|script_key\s*=\s*[\"']"], "vm_hints": ["remote-payload loader (페이로드는 서버에서만 옴, 오프라인 복원 불가)"], "weight": 6},
+    {"id": "fione", "name": "FiOne / Rerubi", "versions": ["*"], "refs": ["https://github.com/Rerumu/FiOne"],
+     "patterns": [r"lua_wrap_state|stm_lua_func|lua_bc_to_state|\bFiOne\b|Rerubi"], "vm_hints": ["Lua 5.1 bytecode interpreter in Lua"], "weight": 7},
+    {"id": "byteluaobf", "name": "ByteLuaObfuscator", "versions": ["*"], "refs": ["https://github.com/kosuke14/ByteLuaObfuscator"],
+     "patterns": [r"ByteLua(?:Obfuscator)?"], "vm_hints": ["bytecode VM"], "weight": 5},
+    {"id": "lennyobf", "name": "LennyObf", "versions": ["*"], "refs": ["https://github.com/asstralnetwork/LennyObf"],
+     "patterns": [r"LennyObf|Lenny\s*Obf"], "vm_hints": ["Lua obfuscator"], "weight": 4},
+    {"id": "luaxen", "name": "LuaXen", "versions": ["*"], "refs": ["https://github.com/bytexenon/luaxen"],
+     "patterns": [r"LuaXen|Xen\s*Obfuscator"], "vm_hints": ["Lua obfuscator"], "weight": 4},
+    {"id": "fusgato", "name": "Fusgato", "versions": ["v1"], "refs": ["https://github.com/peardel/fusgato-v1"],
+     "patterns": [r"[Ff]usgato"], "vm_hints": ["Lua obfuscator"], "weight": 4},
+    {"id": "luarlua", "name": "LuarLua", "versions": ["*"], "refs": ["https://devforum.roblox.com/t/luarlua-obfuscator/1555353"],
+     "patterns": [r"Luar\s*Lua"], "vm_hints": ["Lua obfuscator"], "weight": 3},
+    {"id": "jnkie", "name": "Jnkie", "versions": ["*"], "refs": [],
+     "patterns": [r"[Jj]nkie"], "vm_hints": ["commercial Luau protector"], "weight": 4},
+    {"id": "luasrcdiet", "name": "LuaSrcDiet (minifier)", "versions": ["*"], "refs": ["https://github.com/jirutka/luasrcdiet"],
+     "patterns": [r"LuaSrcDiet"], "vm_hints": ["minifier only, no VM"], "weight": 3},
+    {"id": "luamin", "name": "luamin (minifier)", "versions": ["*"], "refs": ["https://github.com/mathiasbynens/luamin"],
+     "patterns": [r"\bluamin\b"], "vm_hints": ["minifier only, no VM"], "weight": 2},
+    {"id": "luashield", "name": "LuaShield", "versions": ["*"], "refs": [],
+     "patterns": [r"[Ll]ua\s*[Ss]hield"], "vm_hints": ["Lua protector"], "weight": 4},
+    {"id": "luacrypt", "name": "LuaCrypt", "versions": ["*"], "refs": [],
+     "patterns": [r"[Ll]ua\s*[Cc]rypt"], "vm_hints": ["encrypted loader"], "weight": 4},
+    {"id": "xfuscator", "name": "Xfuscator", "versions": ["*"], "refs": [],
+     "patterns": [r"[Xx][Ff]uscator"], "vm_hints": ["Lua obfuscator"], "weight": 4},
+    {"id": "konkon", "name": "Konkon", "versions": ["*"], "refs": [],
+     "patterns": [r"\bKonkon\b"], "vm_hints": ["Lua obfuscator"], "weight": 3},
+    {"id": "ironbrew_reborn", "name": "IronBrew Reborn", "versions": ["*"], "refs": ["https://github.com/terrorlua/obfuscator-samples"],
+     "patterns": [r"IronBrew\s*Reborn|IB\s*Reborn"], "vm_hints": ["IronBrew2 derivative"], "weight": 6},
+    # structural families (no name; detected by shape, scanned over whole file)
+    {"id": "luac_bytecode", "name": "Precompiled Lua bytecode (luac)", "versions": ["5.1", "5.2", "5.3", "5.4"], "refs": [],
+     "patterns": [r"\A\x1bLua"], "vm_hints": ["binary chunk – 실행만 가능, 소스 디컴파일 불가"], "weight": 9, "scan": "body"},
+    {"id": "luajit_bytecode", "name": "LuaJIT bytecode", "versions": ["2.0", "2.1"], "refs": [],
+     "patterns": [r"\A\x1bLJ"], "vm_hints": ["binary chunk"], "weight": 9, "scan": "body"},
+    {"id": "b64_loadstring", "name": "base64/decoder → loadstring wrapper", "versions": ["*"], "refs": [],
+     "patterns": [r"load(?:string)?\s*\(\s*[\w.:]*(?:decode|base64|b64|decrypt|unpack)\w*\s*\("], "vm_hints": ["단일 레이어 래퍼 – 샌드박스 loadstring 캡처로 복원"], "weight": 5, "scan": "body"},
+    {"id": "char_packer", "name": "string.char array packer", "versions": ["*"], "refs": [],
+     "patterns": [r"string\.char\s*\(\s*(?:\d+\s*,\s*){8,}"], "vm_hints": ["숫자 배열로 숨긴 문자열"], "weight": 3, "scan": "body"},
+    {"id": "xor_decrypt", "name": "XOR string decryptor", "versions": ["*"], "refs": [],
+     "patterns": [r"bxor[\s\S]{0,200}string\.(?:byte|char)|string\.(?:byte|char)[\s\S]{0,200}bxor"], "vm_hints": ["런타임 복호화 – 샌드박스가 복호화 문자열을 덤프"], "weight": 4, "scan": "body"},
 ]
 
 
@@ -493,7 +2272,7 @@ def detect_all_vms(source: str) -> list[dict]:
         score = 0
         matched = []
         for pat in prof["patterns"]:
-            if re.search(pat, body if "LPH" in pat or "while" in pat else head, re.I):
+            if re.search(pat, body if ("LPH" in pat or "while" in pat or prof.get("scan") == "body") else head, re.I):
                 score += prof["weight"]
                 matched.append(pat[:40])
         if score > 0:
@@ -1075,50 +2854,6 @@ def our_deobfuscate(source: str, analysis: Analysis) -> dict:
 # 4) Compiler / syntax check (Lua-ish)
 # ─────────────────────────────────────────────
 
-def compile_check_lua(source: str) -> dict:
-    """
-    Pure-Python approximate checker:
-    - balance of keywords end/function/if/do
-    - bracket balance
-    - strips strings/comments roughly
-    """
-    errors = []
-    warnings = []
-    # strip comments/strings roughly
-    s = re.sub(r"--\[\[[\s\S]*?\]\]", "", source)
-    s = re.sub(r"--[^\n]*", "", s)
-    s = re.sub(r"\[(=*)\[[\s\S]*?\]\1\]", '""', s)
-    s = re.sub(r'"(?:\\.|[^"\\])*"', '""', s)
-    s = re.sub(r"'(?:\\.|[^'\\])*'", "''", s)
-
-    for name, left, right in [
-        ("()", s.count("("), s.count(")")),
-        ("{}", s.count("{"), s.count("}")),
-        ("[]", s.count("["), s.count("]")),
-    ]:
-        if left != right:
-            errors.append(f" unbalanced {name}: {left} vs {right}")
-
-    # keyword balance heuristic
-    opens = len(re.findall(r"\b(function|if|for|while|repeat)\b", s))
-    ends = len(re.findall(r"\bend\b", s))
-    if abs(opens - ends) > 2:
-        warnings.append(f"keyword open≈{opens} end≈{ends} (heuristic)")
-
-    # empty?
-    if len(source.strip()) < 1:
-        errors.append("empty source")
-
-    return {
-        "ok": len(errors) == 0,
-        "errors": errors,
-        "warnings": warnings,
-        "bytes": len(source.encode("utf-8")),
-        "lines": source.count("\n") + 1,
-        "note": "괄호/문자열 기반 정적 검사이며 실제 Lua/Luau 컴파일러 검증은 아닙니다.",
-    }
-
-
 # ─────────────────────────────────────────────
 # 5) Roblox / Luau offline environment (server-side only)
 # 실제 실행 없이 분석·덤프·안티탬퍼 우회에 쓰는 완전 스텁
@@ -1304,147 +3039,320 @@ def apply_roblox_env_notes(source: str, dump: dict) -> tuple[str, list[str]]:
     return out, notes
 
 
+
 # ─────────────────────────────────────────────
-# 6) Gemini fix
+# Recovery pipeline v3: real Lua runtime (sandbox dump) + real compiler
 # ─────────────────────────────────────────────
 
-def gemini_fix(prompt_context: str) -> dict:
-    key = (
-        os.environ.get("GEMINI_API_KEY")
-        or os.environ.get("GOOGLE_API_KEY")
-        or os.environ.get("GOOGLE_GEMINI_API_KEY")
-        or ""
-    ).strip()
-    if not key:
-        raise RuntimeError("GEMINI_API_KEY (또는 GOOGLE_API_KEY) 환경변수가 없습니다.")
+def to_text(s: str) -> str:
+    """internal bytes-as-latin-1 str → real unicode text for display/download"""
+    try:
+        return s.encode("latin-1").decode("utf-8")
+    except Exception:
+        try:
+            return s.encode("latin-1", "replace").decode("utf-8", "replace")
+        except Exception:
+            return s
 
-    model = os.environ.get("GEMINI_MODEL", "gemini-2.0-flash").strip() or "gemini-2.0-flash"
-    system = (
-        "You are a Lua/Luau deobfuscation expert for Luraph and generic obfuscators. "
-        "Return JSON only: diagnosis, actions, success_likely, fixed_source, warning. "
-        "Prefer readable Lua with print/functions restored when possible."
-    )
-    url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent?key={key}"
-    body = {
-        "system_instruction": {"parts": [{"text": system}]},
-        "contents": [{"role": "user", "parts": [{"text": prompt_context}]}],
-        "generationConfig": {"temperature": 0.2, "responseMimeType": "application/json"},
+
+def compile_check_lua(source: str) -> dict:
+    """진짜 Lua 컴파일러(load)로 구문 검사. 런타임이 없으면 괄호/키워드 휴리스틱으로 대체."""
+    r = compile_check(source)
+    if r.get("ok") is None:
+        h = _heuristic_check(source)
+        h["note"] = "Lua 런타임을 못 찾아 휴리스틱 검사로 대체됨: " + str(r.get("error"))
+        h["engine"] = "heuristic"
+        return h
+    errors = [] if r["ok"] else [str(r.get("error"))]
+    return {
+        "ok": bool(r["ok"]),
+        "errors": errors,
+        "warnings": [],
+        "bytes": len(source),
+        "lines": source.count("\n") + 1,
+        "engine": f"real compiler ({r.get('version')}, {r.get('backend')})",
+        "note": "실제 Lua 컴파일러로 파싱했습니다(실행 안 함). Luau 전용 문법은 변환 후 검사합니다.",
     }
-    req = urllib.request.Request(
-        url,
-        data=json.dumps(body).encode("utf-8"),
-        headers={"Content-Type": "application/json"},
-        method="POST",
-    )
+
+
+def _heuristic_check(source: str) -> dict:
+    errors, warnings = [], []
+    s = re.sub(r"--\[\[[\s\S]*?\]\]", "", source)
+    s = re.sub(r"--[^\n]*", "", s)
+    s = re.sub(r"\[(=*)\[[\s\S]*?\]\1\]", '""', s)
+    s = re.sub(r'"(?:\\.|[^"\\])*"', '""', s)
+    s = re.sub(r"'(?:\\.|[^'\\])*'", "''", s)
+    for name, l, r in (("()", s.count("("), s.count(")")), ("{}", s.count("{"), s.count("}")),
+                       ("[]", s.count("["), s.count("]"))):
+        if l != r:
+            errors.append(f"unbalanced {name}: {l} vs {r}")
+    opens = len(re.findall(r"\b(function|if|for|while|repeat)\b", s))
+    ends = len(re.findall(r"\bend\b", s))
+    if abs(opens - ends) > 2:
+        warnings.append(f"keyword open≈{opens} end≈{ends}")
+    if not source.strip():
+        errors.append("empty source")
+    return {"ok": not errors, "errors": errors, "warnings": warnings, "bytes": len(source),
+            "lines": source.count("\n") + 1}
+
+
+def _compiles(src: str) -> tuple[bool, str, str]:
+    """(ok, usable_source, note) – tries the Luau shim when plain Lua fails"""
+    r = compile_check(src)
+    if r.get("ok"):
+        return True, src, ""
+    if r.get("ok") is None:
+        return False, src, "no-compiler"
+    if has_luau_syntax(src):
+        conv, notes = luau_to_lua(src)
+        if notes:
+            r2 = compile_check(conv)
+            if r2.get("ok"):
+                return True, conv, "luau→lua: " + ", ".join(sorted(set(notes)))
+    return False, src, str(r.get("error"))
+
+
+def _flat(src: str) -> str:
+    """layout-independent form: comments dropped, everything on one line. Two sources with the
+    same flat bytecode differ only in whitespace/comments/escape spelling of strings."""
+    toks = [t for t in tokenize(src) if t[0] != "comment"]
+    return join_tokens(toks)
+
+
+def _format_verified(src: str) -> tuple[str, str]:
+    """normalise escapes + beautify; accept only if stripped bytecode is identical."""
+    attempts = []
     try:
-        with urllib.request.urlopen(req, timeout=120) as resp:
-            raw = resp.read().decode("utf-8", errors="replace")
-    except urllib.error.HTTPError as e:
-        raise RuntimeError(f"Gemini HTTP {e.code}: {e.read().decode('utf-8','replace')[:1200]}") from e
-
-    parsed = json.loads(raw)
-    text = parsed["candidates"][0]["content"]["parts"][0]["text"]
+        norm, n = normalize_escapes(src)
+        attempts.append(("escapes+format", beautify(norm)))
+    except Exception:
+        pass
     try:
-        data = json.loads(text)
-    except json.JSONDecodeError:
-        m = re.search(r"\{[\s\S]*\}", text)
-        data = json.loads(m.group(0)) if m else {
-            "diagnosis": text[:400],
-            "actions": [],
-            "success_likely": False,
-            "fixed_source": None,
-            "warning": "parse fail",
-        }
-    data["model"] = model
-    return data
+        attempts.append(("format", beautify(src)))
+    except Exception:
+        pass
+    try:
+        flat_src = _flat(src)
+    except Exception:
+        return src, "unformatted"
+    for label, cand in attempts:
+        try:
+            if same_bytecode(flat_src, _flat(cand)):
+                return cand, label
+        except Exception:
+            continue
+    return src, "unformatted"
 
 
-# ─────────────────────────────────────────────
-# Pipeline
-# ─────────────────────────────────────────────
+def _static_candidates(source: str, hits: list[dict]) -> list[tuple[str, str]]:
+    cands: list[tuple[str, str]] = []
+    if any(h["id"] == "luraph" for h in hits) or "LPH" in source[:200000]:
+        for t in peel_lph(source):
+            cands.append(("lph-envelope", t))
+    return cands
 
-def run_pipeline(source: str) -> dict:
-    logs = []
+
+def _trace_source(res: dict, hits: list[dict]) -> str:
+    out = ["-- ⚠ 원본 소스가 아니라 '실행 트레이스'로 재구성한 코드입니다.",
+           "-- VM 바이트코드는 원본 문장으로 되돌릴 수 없어서, 실제 실행 중 일어난 호출(print/game/Instance/loadstring …)을 그대로 기록했습니다."]
+    prints = [to_text(p) for p in (res.get("prints") or [])]
+    if prints:
+        out.append("-- ── 실행 출력 ──")
+        for p in prints[:60]:
+            out.append("--   " + p.replace("\n", " ⏎ ")[:200])
+    urls = res.get("urls") or []
+    if urls:
+        out.append("-- ── 접근 시도한 URL ──")
+        for u in urls[:30]:
+            out.append("--   " + to_text(u)[:300])
+    strs = [to_text(s) for s in (res.get("strings") or [])]
+    if strs:
+        out.append("-- ── 복호화된 문자열(상위 40) ──")
+        for s in strs[:40]:
+            out.append("--   " + s.replace("\n", " ⏎ ")[:160])
+    out.append("")
+    out.append(to_text(res.get("trace") or ""))
+    return "\n".join(out) + "\n"
+
+
+def recover(source: str, forced: Optional[list[dict]] = None) -> dict:
+    logs: list[dict] = []
+
+    def log(stage, name, ok, msg, detail=""):
+        logs.append({"stage": stage, "name": name, "ok": ok, "message": msg, "detail": detail})
+
     analysis = analyze_code(source)
-    logs.append({
-        "stage": 1,
-        "name": "코드 분석",
-        "ok": True,
-        "message": f"{analysis.obfuscator} {analysis.version or ''} conf={analysis.confidence:.0%} complexity={analysis.complexity}",
-        "detail": " | ".join(analysis.notes) + " | " + json.dumps(analysis.features, ensure_ascii=False)[:800],
-    })
+    hits = forced or detect_all_vms(source)
+    log(1, "코드 분석 / VM 감지", True,
+        f"{analysis.obfuscator} {analysis.version or ''} conf={analysis.confidence:.0%} complexity={analysis.complexity}",
+        "hits: " + ", ".join(f"{h['id']}:{h['score']}" for h in hits[:8]))
 
-    # dump stage (전부 서버 사이드)
-    weak_at = analysis.features.get("anti_tamper_hints", 0) < 5
-    rbx = is_roblox_script(source)
-    logs.append({
-        "stage": 2,
-        "name": "안티탬퍼/덤프 전략",
-        "ok": True,
-        "message": ("Roblox env + " if rbx else "") + ("직접 덤프" if weak_at else "무력화 후 덤프"),
-        "detail": (ROBLOX_ENV_DOC.strip()[:280] if rbx else "static dump pipeline"),
-    })
-
-    result = our_deobfuscate(source, analysis)
-    logs.append({
-        "stage": 3,
-        "name": "디컴파일/디옵",
-        "ok": bool(result.get("ok")),
-        "message": f"mode={result.get('mode')} steps={len(result.get('steps') or [])}",
-        "detail": ", ".join(result.get("steps") or [])[:1000],
-    })
-
-    src_out = result.get("source")
-    if src_out:
-        chk = compile_check_lua(src_out)
-        logs.append({
-            "stage": 4,
-            "name": "컴파일/구문 검사",
-            "ok": chk["ok"],
-            "message": "ok" if chk["ok"] else f"errors={chk['errors']}",
-            "detail": json.dumps(chk, ensure_ascii=False)[:800],
-        })
+    probe_info = probe()
+    if not probe_info.get("available"):
+        log(2, "Lua 런타임", False, "사용 가능한 Lua 런타임 없음",
+            str(probe_info.get("error")) + " — requirements.txt 의 lupa 설치 확인")
     else:
-        chk = {"ok": False, "errors": ["no source"], "warnings": []}
-        logs.append({"stage": 4, "name": "컴파일/구문 검사", "ok": False, "message": "소스 없음", "detail": ""})
+        log(2, "Lua 런타임", True, f"{probe_info['lua_version']} via {probe_info['backend']}")
 
-    status = result.get("status") or ("complete" if result.get("ok") else "unresolved")
-    success = bool(status == "complete" and src_out)
+    steps: list[str] = []
+    dump: dict = {}
+    chosen = None  # (kind, text)
+    sandbox_res: dict = {}
+
+    if source.startswith("\x1bLua") or source.startswith("\x1bLJ"):
+        steps.append("precompiled bytecode input (luac/LuaJIT) – 소스 디컴파일 불가, 실행만 시도")
+    run_ok, run_src, cnote = _compiles(source)
+    log(3, "원본 컴파일", run_ok, "OK" if run_ok else f"실패: {cnote}", cnote if run_ok else "")
+    if cnote and run_ok:
+        steps.append(cnote)
+
+    static = _static_candidates(source, hits)
+    for kind, text in static:
+        ok, usable, _ = _compiles(text)
+        if ok:
+            steps.append(f"static {kind} peel OK ({len(text)}B)")
+            chosen = (kind, usable)
+            break
+
+    if run_ok and probe_info.get("available"):
+        sandbox_res = run_sandbox(run_src, timeout=int(os.environ.get("SANDBOX_TIMEOUT", "8")))
+        if sandbox_res.get("fatal") or sandbox_res.get("compile_error"):
+            log(4, "샌드박스 실행(덤프)", False, "실행 실패",
+                str(sandbox_res.get("fatal") or sandbox_res.get("compile_error"))[:500])
+        else:
+            nl = len(sandbox_res.get("layers") or [])
+            log(4, "샌드박스 실행(덤프)", bool(sandbox_res.get("ok")),
+                f"layers={nl} events={sandbox_res.get('events')} prints={len(sandbox_res.get('prints') or [])} "
+                f"retry={sandbox_res.get('attempts')}",
+                (to_text(sandbox_res.get("error") or "") or "정상 종료"))
+            if sandbox_res.get("timeout"):
+                steps.append("sandbox timeout (무한루프/반복 감지, 부분 결과)")
+    else:
+        log(4, "샌드박스 실행(덤프)", False, "건너뜀", "컴파일 실패 또는 런타임 없음")
+
+    # ── choose best recovered text ──
+    layer_meta = []
+    layers = list(sandbox_res.get("layers") or [])
+    textual = [l for l in layers if not l.get("bytecode") and not l.get("src", "").startswith("-- [decomrap:http-stub]")]
+    textual.sort(key=lambda l: (l.get("depth", 0), l.get("size", 0)), reverse=True)
+    for l in textual[:8]:
+        ok, usable, note = _compiles(l["src"])
+        layer_meta.append({"depth": l.get("depth"), "size": l.get("size"), "compiles": ok, "note": note[:120]})
+        if ok and chosen is None:
+            chosen = ("loadstring-layer", usable)
+            steps.append(f"loadstring 레이어 depth={l.get('depth')} size={l.get('size')} 채택")
+    for l in layers:
+        if l.get("bytecode"):
+            layer_meta.append({"depth": l.get("depth"), "size": l.get("size"), "bytecode": True})
+
+    kind = None
+    out_src = None
+    strong_hits = [h for h in hits if h.get("score", 0) >= 5]
+    if chosen is None and run_ok and not layers and not strong_hits and readability(run_src)["score"] >= 0.7:
+        kind = "plain"
+        if run_src is source:
+            out_src, fmt = _format_verified(source)
+        else:
+            try:
+                out_src, fmt = beautify(source), "format(Luau, 미검증)"
+            except Exception:
+                out_src, fmt = source, "unformatted"
+        steps.append("난독화 아님 — 정리만 수행 (" + fmt + ")")
+    elif chosen:
+        kind = chosen[0]
+        out_src, fmt = _format_verified(chosen[1])
+        steps.append("포맷: " + fmt)
+    elif sandbox_res.get("trace") or sandbox_res.get("prints") or sandbox_res.get("strings"):
+        kind = "trace"
+        out_src = _trace_source(sandbox_res, hits)
+
+    header = ["-- Decomrap v3 — " + {
+        "loadstring-layer": "loadstring 레이어에서 복원한 소스",
+        "lph-envelope": "Luraph envelope(base85+LZMA) 복원 소스",
+        "trace": "실행 트레이스 재구성 (원본 아님)",
+        "plain": "정리된 소스 (난독화 아님)",
+        None: "복원 실패",
+    }[kind],
+        "-- detected: " + (", ".join(f"{h['name']}" for h in hits[:5]) or analysis.obfuscator)]
+    if steps:
+        header.append("-- steps: " + "; ".join(steps)[:400])
+    if kind in ("loadstring-layer", "lph-envelope", "plain") and sandbox_res.get("prints"):
+        uniq = []
+        for p_ in sandbox_res["prints"]:
+            if to_text(p_)[:60] not in uniq:
+                uniq.append(to_text(p_)[:60])
+        header.append("-- runtime output: " + " | ".join(uniq[:6]))
+
+    final_src = None
+    chk = {"ok": False, "errors": ["no source"], "warnings": []}
+    if out_src is not None:
+        body = out_src if kind == "trace" else to_text(out_src)
+        final_src = "\n".join(header) + "\n\n" + body
+        chk = compile_check_lua(out_src if run_src is source or kind != "plain" else run_src)
+        log(5, "결과 컴파일 검증", chk.get("ok"), "OK" if chk.get("ok") else f"errors={chk.get('errors')}",
+            chk.get("engine", ""))
+    else:
+        log(5, "결과 컴파일 검증", False, "복원된 소스 없음")
+
+    if kind in ("loadstring-layer", "lph-envelope", "plain") and chk.get("ok"):
+        status = "complete"
+    elif kind in ("trace", "loadstring-layer", "lph-envelope", "plain"):
+        status = "partial"
+    else:
+        status = "unresolved"
+    success = status == "complete"
+
     warning = None
-    if not success:
-        label = "부분 분석 결과" if status == "partial" else "복원되지 않은 원본"
-        warning = (
-            f"{label}입니다. 패밀리 감지 자체는 디옵 성공이 아닙니다. "
-            f"분석={analysis.obfuscator}/{analysis.version}, mode={result.get('mode')}. "
-            "문자열/상수 덤프와 원본 코드를 함께 확인하세요."
-        )
-    logs.append({
-        "stage": 5,
-        "name": "검증",
-        "ok": success,
-        "message": "성공" if success else "부분/실패",
-        "detail": warning or "",
-    })
+    if status == "partial" and kind == "trace":
+        warning = ("VM 보호 스크립트라서 원본 문장은 복원하지 못했고, 실행 트레이스로 재구성했습니다. "
+                   "print/API 호출/URL/복호화 문자열은 정확하지만 변수명·제어흐름은 원본과 다릅니다.")
+    elif status == "partial":
+        warning = "복원 소스가 컴파일 검증을 통과하지 못했습니다."
+    elif status == "unresolved":
+        warning = ("복원 실패: 스크립트가 실행 중 아무것도 남기지 않았거나 컴파일/실행이 막혔습니다. "
+                   "로그의 샌드박스 단계 상세를 확인하세요.")
 
+    dump.update(dump_constants_and_strings(source))
+    rt_strings = [to_text(s) for s in (sandbox_res.get("strings") or [])]
+    dump.update({
+        "decrypted_strings": rt_strings[:300],
+        "prints": [to_text(p) for p in (sandbox_res.get("prints") or [])],
+        "urls": [to_text(u) for u in (sandbox_res.get("urls") or [])],
+        "layers": layer_meta,
+        "undefined_globals": sandbox_res.get("undefined") or [],
+        "events": sandbox_res.get("events"),
+        "sandbox_error": to_text(sandbox_res.get("error") or ""),
+        "sandbox_backend": sandbox_res.get("backend"),
+        "extra_proxies": sandbox_res.get("extra_proxies"),
+        "trace_excerpt": to_text((sandbox_res.get("trace") or "")[:6000]),
+        "families": [h["id"] for h in hits],
+    })
+    if rt_strings:
+        dump["strings"] = rt_strings[:250] + [s for s in dump.get("strings", []) if s not in set(rt_strings)][:100]
+    dump["roblox_env"] = is_roblox_script(source)
+
+    log(6, "검증", success, "성공" if success else ("부분" if status == "partial" else "실패"), warning or "")
     return {
         "success": success,
         "status": status,
         "version": analysis.version,
-        "obfuscator": analysis.obfuscator,
+        "obfuscator": hits[0]["name"] if hits else analysis.obfuscator,
         "analysis": {
-            "confidence": analysis.confidence,
-            "complexity": analysis.complexity,
-            "features": analysis.features,
-            "notes": analysis.notes,
-            "is_plain": analysis.is_plain_lua,
+            "confidence": analysis.confidence, "complexity": analysis.complexity,
+            "features": analysis.features, "notes": analysis.notes, "is_plain": analysis.is_plain_lua,
         },
-        "source": src_out,
-        "dump": result.get("dump"),
+        "source": final_src,
+        "dump": dump,
         "warning": warning,
         "logs": logs,
-        "tool_used": f"our_engine:{result.get('mode')}",
+        "tool_used": f"decomrap3:{kind or 'none'}",
         "compile": chk,
+        "hits": hits,
     }
+
+
+def run_pipeline(source: str) -> dict:
+    return recover(source)
 
 
 def save_run(filename: str, result: dict, source: str) -> str:
@@ -1455,6 +3363,7 @@ def save_run(filename: str, result: dict, source: str) -> str:
         "created_at": time.time(),
         "filename": filename,
         "success": result.get("success"),
+        "status": result.get("status"),
         "version": result.get("version"),
         "obfuscator": result.get("obfuscator"),
         "tool_used": result.get("tool_used"),
@@ -1486,7 +3395,7 @@ def save_run(filename: str, result: dict, source: str) -> str:
 # FastAPI
 # ─────────────────────────────────────────────
 
-app = FastAPI(title="Lua/Luraph Deobf Pro", version="2.2.0")
+app = FastAPI(title="Decomrap", version="3.0.0")
 
 
 def _check_admin(token: Optional[str]):
@@ -1496,7 +3405,7 @@ def _check_admin(token: Optional[str]):
 
 INDEX = """<!DOCTYPE html>
 <html lang="ko"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-<title>Decomrap — Multi-VM Lua Deobfuscator</title>
+<title>Decomrap v3 — Multi-VM Lua Deobfuscator</title>
 <style>
 :root{--bg:#0b1220;--card:#131c2e;--border:#243047;--text:#e8eef8;--muted:#8b9bb4;--accent:#3b82f6;--ok:#22c55e;--warn:#f59e0b;--fail:#ef4444}
 *{box-sizing:border-box}body{margin:0;font-family:system-ui,-apple-system,sans-serif;background:var(--bg);color:var(--text);line-height:1.5}
@@ -1608,8 +3517,8 @@ a{color:#60a5fa}
 
 <!-- COMPILE -->
 <div id="panel-compile" class="card hidden">
-  <h2>실제 컴파일러 기반 검증 (휴리스틱 + 구조 검사)</h2>
-  <p class="muted">환경에 luac/luau 가 없으면 정적 구문·구조 휴리스틱으로 검증합니다. 성공해도 의미론적 동치는 보장하지 않습니다.</p>
+  <h2>실제 Lua 컴파일러 검증</h2>
+  <p class="muted">서버의 실제 Lua 런타임으로 파싱합니다(실행 안 함). 런타임이 없을 때만 휴리스틱으로 대체됩니다.</p>
   <textarea id="compileSource" rows="8" placeholder="검증할 Lua 소스"></textarea>
   <button id="btnCompile">검증 실행</button>
   <pre id="compileOut" style="margin-top:.8rem"></pre>
@@ -1710,10 +3619,10 @@ if(btnRun){
     var stages = [
       [12,'업로드 및 정규화…'],
       [28,'자동 난독화기 / VM 시그니처 스캔…'],
-      [45,'엔진 매칭 · 안티탬퍼 무력화 · Roblox env…'],
-      [62,'페이로드 추출 / 상수·문자열 복원…'],
+      [45,'Lua 샌드박스 실행 · loadstring/print/API 덤프…'],
+      [62,'레이어 추출 · 복호화 문자열 수집…'],
       [78,'구조 정리 및 멀티 패스…'],
-      [92,'컴파일러 휴리스틱 검증…']
+      [92,'실제 Lua 컴파일러 검증…']
     ];
     var i=0;
     stopProgress();
@@ -1758,10 +3667,10 @@ if(btnRun){
       var badge = document.getElementById('statusBadge');
       if(badge){
         badge.className = 'badge ' + (ok ? 'ok' : (text.length > 200 ? 'partial' : 'fail'));
-        badge.textContent = ok ? 'COMPLETE' : 'PARTIAL / UNRESOLVED';
+        badge.textContent = ok ? 'COMPLETE' : ((r.headers.get('X-Status')||'').toUpperCase() || 'PARTIAL / UNRESOLVED');
       }
       var meta = document.getElementById('resultMeta');
-      if(meta) meta.textContent = 'run_id='+rid+' · bytes='+text.length+(eng!=='auto'?' · engine='+eng:'')+(ok?'':' · server-side only');
+      if(meta) meta.textContent = 'status='+(r.headers.get('X-Status')||'')+' · run_id='+rid+' · bytes='+text.length+(eng!=='auto'?' · engine='+eng:'')+(ok?'':' · server-side only');
       var prev = document.getElementById('resultPreview');
       if(prev) prev.textContent = text.slice(0,12000) + (text.length>12000 ? '\\n…' : '');
 
@@ -1910,10 +3819,12 @@ def index():
 
 @app.get("/health")
 def health():
+    p = probe()
     return {
         "ok": True,
-        "gemini": bool(os.environ.get("GEMINI_API_KEY") or os.environ.get("GOOGLE_API_KEY")),
-        "version": "2.2.0",
+        "version": "3.0.0",
+        "lua_runtime": p,
+        "vm_profiles": len(VM_PROFILES),
         "roblox_env": True,
         "server_side_only": True,
     }
@@ -1929,14 +3840,12 @@ async def run(
     max_bytes = int(os.environ.get("MAX_UPLOAD_BYTES", str(2 * 1024 * 1024)))
     if len(raw) > max_bytes:
         raise HTTPException(413, f"파일이 너무 큽니다. 최대 {max_bytes} bytes")
-    try:
-        source = raw.decode("utf-8")
-    except UnicodeDecodeError:
-        source = raw.decode("latin-1", errors="replace")
+    if raw.startswith(b"\xef\xbb\xbf"):
+        raw = raw[3:]
+    source = raw.decode("latin-1")  # bytes-as-str: 어떤 바이트도 손실 없이 Lua 로 전달
     if len(source.strip()) < 2:
         raise HTTPException(400, "빈 파일")
 
-    # 강제 엔진이 있으면 해당 패밀리 핸들러를 우선 실행 (서버에서만)
     forced_hits: list[dict] = []
     if engine and engine.strip() and engine != "auto":
         hits = detect_all_vms(source)
@@ -1945,51 +3854,18 @@ async def run(
             for p in VM_PROFILES:
                 if p["id"] == engine:
                     forced = [{
-                        "id": p["id"],
-                        "name": p["name"],
-                        "versions": p.get("versions") or [],
-                        "score": 99,
-                        "matched": ["manual"],
-                        "vm_hints": p.get("vm_hints") or [],
+                        "id": p["id"], "name": p["name"], "versions": p.get("versions") or [],
+                        "score": 99, "matched": ["manual"], "vm_hints": p.get("vm_hints") or [],
                         "refs": p.get("refs") or [],
                     }]
                     break
-        if forced:
-            forced_hits = forced
+        forced_hits = forced
 
+    result = await run_in_threadpool(recover, source, forced_hits or None)
     if forced_hits:
-        family = handle_by_family(source, forced_hits)
-        analysis = analyze_code(source)
-        chk = compile_check_lua(family.get("source") or "")
-        success = bool(family.get("status") == "complete" and family.get("source"))
-        result = {
-            "success": success,
-            "status": family.get("status") or "partial",
-            "version": version or analysis.version,
-            "obfuscator": forced_hits[0]["name"],
-            "analysis": {
-                "confidence": analysis.confidence,
-                "complexity": analysis.complexity,
-                "features": analysis.features,
-                "notes": analysis.notes,
-                "is_plain": analysis.is_plain_lua,
-            },
-            "source": family.get("source"),
-            "dump": family.get("dump"),
-            "warning": None if success else "강제 엔진 경로 — 부분/미해결일 수 있습니다.",
-            "logs": [
-                {"stage": 1, "name": "강제 엔진", "ok": True, "message": f"{engine}:{version or '*'}", "detail": ""},
-                {"stage": 2, "name": "멀티 패스", "ok": family.get("ok"), "message": family.get("mode"), "detail": "; ".join(family.get("steps") or [])},
-                {"stage": 3, "name": "컴파일 검사", "ok": chk.get("ok"), "message": "ok" if chk.get("ok") else str(chk.get("errors")), "detail": ""},
-            ],
-            "tool_used": f"forced:{engine}" + (f":{version}" if version else ""),
-            "compile": chk,
-            "hits": forced_hits,
-            "forced_engine": engine,
-            "forced_version": version,
-        }
-    else:
-        result = run_pipeline(source)
+        result["forced_engine"] = engine
+        result["forced_version"] = version
+        result["tool_used"] += f"|forced:{engine}" + (f":{version}" if version else "")
 
     rid = save_run(file.filename or "script.lua", result, source)
 
@@ -1997,16 +3873,15 @@ async def run(
         body = f"-- run_id: {rid}\n-- tool: {result.get('tool_used')}\n"
         if result.get("warning"):
             body += "-- " + str(result["warning"]).replace("\n", "\n-- ") + "\n"
-        if (result.get("dump") or {}).get("roblox_env"):
-            body += "-- roblox_env: server stub was applied\n"
         body += "\n" + result["source"]
         return PlainTextResponse(
             body,
             media_type="text/plain; charset=utf-8",
             headers={
-                "Content-Disposition": f'attachment; filename="deobf_{file.filename or "out.lua"}"',
+                "Content-Disposition": 'attachment; filename="deobf_out.lua"',
                 "X-Run-Id": rid,
                 "X-Success": "1" if result.get("success") else "0",
+                "X-Status": result.get("status") or "",
             },
         )
 
@@ -2018,7 +3893,7 @@ async def run(
             "obfuscator": result.get("obfuscator"),
             "warning": result.get("warning"),
             "logs": [
-                f"[{x.get('stage')}] {'OK' if x.get('ok') else 'FAIL'} {x.get('name')}: {x.get('message')}"
+                f"[{x.get('stage')}] {'OK' if x.get('ok') else 'FAIL'} {x.get('name')}: {x.get('message')} {x.get('detail') or ''}"
                 for x in result.get("logs") or []
             ],
             "admin": f"/admin/run/{rid}",
@@ -2031,16 +3906,12 @@ async def run(
 @app.post("/compile")
 async def compile_file(file: UploadFile = File(...)):
     raw = await file.read()
-    try:
-        source = raw.decode("utf-8")
-    except UnicodeDecodeError:
-        source = raw.decode("latin-1", errors="replace")
-    return compile_check_lua(source)
+    return await run_in_threadpool(compile_check_lua, raw.decode("latin-1"))
 
 
 @app.post("/compile_text")
 async def compile_text(source: str = Form("")):
-    return compile_check_lua(source)
+    return await run_in_threadpool(compile_check_lua, source.encode("utf-8").decode("latin-1"))
 
 
 @app.get("/admin", response_class=HTMLResponse)
@@ -2084,7 +3955,10 @@ def admin_run(rid: str, token: Optional[str] = Query(None)):
     for s in rec.get("logs") or []:
         logs += f"<div>[{s.get('stage')}] {'OK' if s.get('ok') else 'FAIL'} <b>{s.get('name')}</b>: {s.get('message')}<pre style='white-space:pre-wrap;background:#111;padding:.5rem'>{(s.get('detail') or '')[:2000]}</pre></div>"
     dump = rec.get("dump") or {}
-    strs = "\n".join((dump.get("decoded_string_char") or [])[:40] + (dump.get("strings") or [])[:40])
+    strs = "\n".join((dump.get("decrypted_strings") or dump.get("decoded_string_char") or [])[:60] + (dump.get("strings") or [])[:40])
+    prints = "\n".join(dump.get("prints") or [])
+    import html as _h
+    strs, prints = _h.escape(strs), _h.escape(prints)
     html = f"""<!DOCTYPE html><html lang=ko><head><meta charset=utf-8>
 <meta name=viewport content="width=device-width,initial-scale=1">
 <title>Run {rid}</title>
@@ -2098,62 +3972,11 @@ textarea{{width:100%;min-height:70px;background:#0f172a;color:#e7ecf3;border:1px
 <p>{rec.get('obfuscator')} {rec.get('version')} · {rec.get('tool_used')}</p>
 <p style="color:#fca5a5">{rec.get('warning') or ''}</p>
 <h3>로그</h3>{logs}
-<h3>덤프 문자열</h3><pre>{strs or '(없음)'}</pre>
+<h3>실행 출력 (print)</h3><pre>{prints or '(없음)'}</pre>
+<h3>복호화/덤프 문자열</h3><pre>{strs or '(없음)'}</pre>
 <h3>소스 미리보기</h3><pre>{(rec.get('source_preview') or '')[:4000]}</pre>
-<form method=post action="/admin/run/{rid}/fix{q}">
-<label>Gemini 보완 힌트</label>
-<textarea name=hint placeholder="print 문 복구, v14 peel 등"></textarea>
-<button type=submit>Gemini 보완</button>
-</form>
 </body></html>"""
     return HTMLResponse(html)
-
-
-@app.post("/admin/run/{rid}/fix")
-async def admin_fix(rid: str, hint: str = Form(""), token: Optional[str] = Query(None)):
-    _check_admin(token)
-    with _LOCK:
-        rec = _RUNS.get(rid)
-    if not rec:
-        raise HTTPException(404, "not found")
-
-    ctx = [
-        f"file={rec.get('filename')}",
-        f"obfuscator={rec.get('obfuscator')} version={rec.get('version')}",
-        f"warning={rec.get('warning')}",
-        "logs:",
-        json.dumps(rec.get("logs"), ensure_ascii=False)[:3000],
-        "source_preview:",
-        (rec.get("source_preview") or "")[:4000],
-        "input_preview:",
-        (rec.get("input_preview") or "")[:2500],
-        "dump:",
-        json.dumps(rec.get("dump"), ensure_ascii=False)[:2000],
-        f"hint: {hint}",
-        "Return JSON with fixed_source when possible.",
-    ]
-    try:
-        out = gemini_fix("\n".join(ctx))
-    except Exception as e:
-        raise HTTPException(500, {"error": str(e), "hint": "GEMINI_API_KEY 또는 GOOGLE_API_KEY 를 Render 환경변수에 넣으세요."})
-
-    entry = {"ts": time.time(), **{k: out.get(k) for k in ("diagnosis", "actions", "fixed_source", "warning", "model", "success_likely")}}
-    with _LOCK:
-        rec.setdefault("fix_history", []).append(entry)
-        if out.get("fixed_source"):
-            rec["source_full"] = out["fixed_source"]
-            rec["source_preview"] = out["fixed_source"][:3000]
-            if out.get("success_likely"):
-                rec["success"] = True
-
-    if out.get("fixed_source"):
-        body = f"-- fixed by Gemini ({out.get('model')})\n-- {out.get('diagnosis')}\n\n{out['fixed_source']}"
-        return PlainTextResponse(
-            body,
-            media_type="text/plain; charset=utf-8",
-            headers={"Content-Disposition": f'attachment; filename="fixed_{rid}.lua"'},
-        )
-    return JSONResponse(out)
 
 
 @app.get("/admin/api/runs")
