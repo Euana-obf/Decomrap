@@ -1790,25 +1790,35 @@ VM_PROFILES = [
     {
         "id": "luraph",
         "name": "Luraph",
-        "versions": ["14.7", "14.8", "14.9", "15.x", "15.1"],
+        "versions": ["14.7", "14.8", "14.9", "15.x", "15.1", "13.x", "12.x", "11.x", "10.x", "8.x", "7.x", "3.x", "2.x", "1.x"],
         "refs": [
+            "https://github.com/coazy/luraph-v14.7-unwrap",
             "https://github.com/caomod2077/Deobfuscator-Luraph-V15",
             "https://github.com/KryptIT/luraph-v15-v14.x-deobfuscator",
-            "https://github.com/ServerDeadd/Luraph-v15.1-Deobfuscator",
-            "https://github.com/coazy/luraph-v14.7-unwrap",
+            "https://github.com/binxgtl/luau-vmp-deobf",
             "https://github.com/4fundsagent-source/luraph-deobfuscator",
             "https://github.com/mehCake/luraph-deobfuscator-py",
-            "https://github.com/Nik4oo/LuraphDeobfuscator",
+            "https://github.com/VTILServer/Luraph",
             "https://github.com/terrorlua/obfuscator-samples",
         ],
         "patterns": [
             r"Luraph Obfuscator v\d+",
-            r"\[=*\[LPH[!%#$&]?",
+            r"This file was protected using Luraph",
+            r"\[=*\[LPH[!%#$&\-:/]?",
             r"LPH_CRASH\s*\(",
             r"LPH_ENCSTR|LPH_ENCFUNC|LPH_NO_VIRTUALIZE|LPH_ATTRIBUTES",
             r"--\s*Luraph\s+Obfuscator",
+            r"This VM can only run Luraph scripts",
+            r"This VM only supports Luraph v\d+",
+            r"Luraph decompression error",
+            r"\\027LPH|\\x1bLPH",
         ],
-        "vm_hints": ["base85+raw LZMA1 envelope", "custom register VM", "setmetatable dispatch", "SoA prototype"],
+        "vm_hints": [
+            "base85+raw LZMA1 envelope (v14.7: lc=3 lp=0 pb=0, little-endian base85)",
+            "custom register VM with parallel operand arrays",
+            "setmetatable dispatch / SoA prototype",
+            "load(interpreter)(bytecode) two-literal loader",
+        ],
         "weight": 10,
     },
     {
@@ -2320,10 +2330,28 @@ def handle_by_family(source: str, hits: list[dict]) -> dict:
     ids = {h["id"] for h in hits}
 
     if "luraph" in ids:
-        peeled = peel_lph(out)
-        if peeled:
-            out = max(peeled, key=len)
-            steps.append(f"luraph peel chunks={len(peeled)}")
+        try:
+            structured = peel_lph_layers(out)
+            dump_extra["lph_layers"] = [
+                {"kind": L["kind"], "size": L["size"], "raw_head": L.get("raw_head")}
+                for L in structured.get("layers") or []
+            ]
+            if structured.get("interpreter"):
+                out = structured["interpreter"]
+                steps.append(
+                    f"luraph v14.7-style peel: interpreter={len(out)}B "
+                    f"bytecode_layers={structured.get('n_bytecode', 0)}"
+                )
+            else:
+                peeled = peel_lph(out)
+                if peeled:
+                    out = max((t for t in peeled if not t.startswith("-- [decomrap:lph-bytecode")), key=len, default=peeled[0])
+                    steps.append(f"luraph peel chunks={len(peeled)}")
+        except Exception as e:
+            peeled = peel_lph(out)
+            if peeled:
+                out = max(peeled, key=len)
+                steps.append(f"luraph peel chunks={len(peeled)} (fallback: {e})")
 
     if "prometheus" in ids or "psu" in ids or "wearedevs" in ids:
         tables = re.findall(r"\{\s*(?:[\"'][^\"']+[\"']\s*,\s*){5,}", out[:100000])
@@ -2652,9 +2680,14 @@ def dump_constants_and_strings(source: str) -> dict:
 
 
 
-def ascii85_decode(data: str) -> bytes:
+def ascii85_decode(data: str, little_endian: bool = True) -> bytes:
+    """Luraph v14.7-style base85: drop 4-byte LPH* magic, expand z→4 zero bytes,
+    5-char groups → 32-bit word. Luraph packs little-endian (string.pack('<I4', n));
+    older public tools often used big-endian — try both when needed."""
     data = re.sub(r"\s+", "", data)
-    data = re.sub(r"^LPH[!%#$&]?", "", data)
+    # Magic is always "LPH" + one variant byte (LPH&, LPH$, LPH#, LPH!, LPH-, LPH:, LPH/, …)
+    if data.startswith("LPH") and len(data) > 4:
+        data = data[4:]
     out = bytearray()
     i, n = 0, len(data)
     while i < n:
@@ -2665,19 +2698,49 @@ def ascii85_decode(data: str) -> bytes:
         chunk = data[i : i + 5]
         i += len(chunk)
         if len(chunk) < 5:
+            # Real Luraph payloads are group-aligned; pad like Adobe ascii85 if a tail appears
             chunk = chunk + "u" * (5 - len(chunk))
         try:
             value = 0
             for c in chunk:
                 value = value * 85 + (ord(c) - 33)
-            out.extend([(value >> 24) & 255, (value >> 16) & 255, (value >> 8) & 255, value & 255])
+            if little_endian:
+                out.extend([
+                    value & 255,
+                    (value >> 8) & 255,
+                    (value >> 16) & 255,
+                    (value >> 24) & 255,
+                ])
+            else:
+                out.extend([
+                    (value >> 24) & 255,
+                    (value >> 16) & 255,
+                    (value >> 8) & 255,
+                    value & 255,
+                ])
         except Exception:
             break
     return bytes(out)
 
 
 def try_lzma(raw: bytes) -> Optional[bytes]:
-    for c in (raw, b"\x5d\x00\x00\x00\x04" + raw, b"\x5d\x00\x00\x01\x00" + raw):
+    """v14.7 raw LZMA1: lc=3, lp=0, pb=0, no props byte, no size field.
+    Synthesise a standard header (props=3, dict size, unknown size) for the system decoder,
+    and also try FORMAT_RAW + a few common pre-pended headers from older tools."""
+    if not raw:
+        return None
+    # props = (pb*5 + lp)*9 + lc = 3
+    # dict size 2^24 (common); uncompressed size unknown = 0xFFFFFFFFFFFFFFFF
+    synth = bytes([3]) + struct.pack("<I", 1 << 24) + b"\xff\xff\xff\xff\xff\xff\xff\xff" + raw
+    candidates = (
+        raw,
+        synth,
+        b"\x5d\x00\x00\x00\x04" + raw,   # classic props-style header some peelers used
+        b"\x5d\x00\x00\x01\x00" + raw,
+        bytes([3]) + struct.pack("<I", 1 << 20) + b"\xff\xff\xff\xff\xff\xff\xff\xff" + raw,
+        bytes([3]) + struct.pack("<I", 1 << 16) + b"\xff\xff\xff\xff\xff\xff\xff\xff" + raw,
+    )
+    for c in candidates:
         try:
             return lzma.decompress(c)
         except Exception:
@@ -2692,28 +2755,90 @@ def try_lzma(raw: bytes) -> Optional[bytes]:
         return None
 
 
-def peel_lph(source: str) -> list[str]:
-    """Extract and decode LPH payloads to lua/text when possible"""
-    recovered = []
-    for m in re.finditer(r"\[(=*)\[(LPH[!%#$&]?[\s\S]*?)\]\1\]", source):
-        body = m.group(2)
-        if len(body) < 40:
-            continue
+def _lph_body_to_blob(body: str) -> Optional[bytes]:
+    """Decode one LPH long-string body → decompressed bytes (or None)."""
+    if len(body) < 40:
+        return None
+    # Prefer little-endian (v14.7+); fall back to big-endian for older public samples
+    for le in (True, False):
         try:
-            decoded = ascii85_decode(body)
+            decoded = ascii85_decode(body, little_endian=le)
+            if len(decoded) < 16:
+                continue
             dec = try_lzma(decoded)
-            blob = dec or decoded
-            for enc in ("utf-8", "latin-1"):
-                try:
-                    text = blob.decode(enc)
-                    if sum(k in text for k in ("function", "local", "return", "end")) >= 2:
-                        recovered.append(text)
-                    break
-                except Exception:
-                    continue
+            if dec and len(dec) > 32:
+                return dec
+            # Some older builds skip LZMA and embed plain Lua / bytecode
+            if le and (b"function" in decoded[:2000] or decoded[:4] in (b"\x1bLua", b"\x1bLJ")):
+                return decoded
         except Exception:
             continue
+    return None
+
+
+def peel_lph(source: str) -> list[str]:
+    """Extract and decode LPH long-string payloads (v14.7 envelope and older).
+
+    v14.7 layout after peel:
+      literal 1 → VM interpreter as plain loadable Lua (~40 KB)
+      literal 2 → VM bytecode blob for the original script
+    We return any text that looks like Lua source (the interpreter). Bytecode
+    blobs are not returned as source but their presence is useful for the
+    sandbox path (loadstring capture / runtime dump).
+    """
+    recovered: list[str] = []
+    # Match [=[LPH…]=] / [[LPH…]] including variant magic chars after LPH
+    for m in re.finditer(r"\[(=*)\[(LPH[\s\S]*?)\]\1\]", source):
+        body = m.group(2)
+        blob = _lph_body_to_blob(body)
+        if not blob:
+            continue
+        # Prefer UTF-8 text that looks like a Lua VM interpreter
+        for enc in ("utf-8", "latin-1"):
+            try:
+                text = blob.decode(enc)
+            except Exception:
+                continue
+            hits = sum(1 for k in ("function", "local", "return", "end", "setmetatable") if k in text)
+            if hits >= 2 and not text.startswith("\x1b"):
+                recovered.append(text)
+                break
+        else:
+            # Keep a short marker so callers know a binary layer existed
+            if blob[:4] in (b"\x1bLua", b"\x1bLJ") or len(blob) > 10_000:
+                recovered.append(
+                    f"-- [decomrap:lph-bytecode layer size={len(blob)} magic={blob[:4]!r}]\n"
+                )
     return recovered
+
+
+def peel_lph_layers(source: str) -> dict:
+    """Structured peel for v14.7: separate interpreter source vs bytecode layers."""
+    layers: list[dict] = []
+    for m in re.finditer(r"\[(=*)\[(LPH[\s\S]*?)\]\1\]", source):
+        body = m.group(2)
+        blob = _lph_body_to_blob(body)
+        if not blob:
+            continue
+        kind = "unknown"
+        text = None
+        if blob[:4] in (b"\x1bLua", b"\x1bLJ"):
+            kind = "bytecode"
+        else:
+            for enc in ("utf-8", "latin-1"):
+                try:
+                    t = blob.decode(enc)
+                except Exception:
+                    continue
+                if sum(1 for k in ("function", "local", "return", "end") if k in t) >= 2:
+                    kind = "interpreter"
+                    text = t
+                    break
+            if kind == "unknown" and len(blob) > 10_000:
+                kind = "bytecode"
+        layers.append({"kind": kind, "size": len(blob), "text": text, "raw_head": blob[:32].hex()})
+    interp = next((L["text"] for L in layers if L["kind"] == "interpreter" and L.get("text")), None)
+    return {"layers": layers, "interpreter": interp, "n_bytecode": sum(1 for L in layers if L["kind"] == "bytecode")}
 
 
 # ─────────────────────────────────────────────
@@ -3146,9 +3271,20 @@ def _format_verified(src: str) -> tuple[str, str]:
 
 def _static_candidates(source: str, hits: list[dict]) -> list[tuple[str, str]]:
     cands: list[tuple[str, str]] = []
-    if any(h["id"] == "luraph" for h in hits) or "LPH" in source[:200000]:
-        for t in peel_lph(source):
-            cands.append(("lph-envelope", t))
+    if any(h["id"] == "luraph" for h in hits) or "LPH" in source[:200000] or re.search(
+        r"Luraph Obfuscator v\d+|This file was protected using Luraph", source[:4000], re.I
+    ):
+        # Prefer structured peel (interpreter vs bytecode) for v14.7+
+        try:
+            structured = peel_lph_layers(source)
+            if structured.get("interpreter"):
+                cands.append(("lph-envelope", structured["interpreter"]))
+            for t in peel_lph(source):
+                if t and not t.startswith("-- [decomrap:lph-bytecode") and t not in [c[1] for c in cands]:
+                    cands.append(("lph-envelope", t))
+        except Exception:
+            for t in peel_lph(source):
+                cands.append(("lph-envelope", t))
     return cands
 
 
