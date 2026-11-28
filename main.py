@@ -14,6 +14,7 @@ from __future__ import annotations
 import ast
 import base64
 import hashlib
+import itertools
 import json
 import lzma
 import os
@@ -27,6 +28,7 @@ import uuid
 import subprocess
 import sys
 from dataclasses import dataclass, field
+from functools import lru_cache
 from pathlib import Path
 from typing import Any, Optional
 
@@ -1818,6 +1820,7 @@ VM_PROFILES = [
             "custom register VM with parallel operand arrays",
             "setmetatable dispatch / SoA prototype",
             "load(interpreter)(bytecode) two-literal loader",
+            "shortcut-dictionary base85 variant (Femboy/LILAC, Luau buffer) — per-sample digit weights",
         ],
         "weight": 10,
     },
@@ -2258,6 +2261,34 @@ VM_PROFILES = [
      "patterns": [r"\bKonkon\b"], "vm_hints": ["Lua obfuscator"], "weight": 3},
     {"id": "ironbrew_reborn", "name": "IronBrew Reborn", "versions": ["*"], "refs": ["https://github.com/terrorlua/obfuscator-samples"],
      "patterns": [r"IronBrew\s*Reborn|IB\s*Reborn"], "vm_hints": ["IronBrew2 derivative"], "weight": 6},
+    # ── v3.1: 업로드 샘플 분석으로 추가 (LILAC / HarryLua / Decompy 부분출력) ──
+    {"id": "femboy_lilac", "name": "Femboy Obfuscator (LILAC / lilac.su)", "versions": ["v16.3"], "refs": ["https://lilac.su/"],
+     "patterns": [r"protected using Femboy Obfuscator", r"Femboy\s+Obfuscator\s+v\d+", r"lilac\.su"],
+     "vm_hints": ["Luraph 호환 LPH 봉투 (Luau buffer 계열)",
+                  "단축사전 base85: 단축문자 10개(공백 포함) → 5글자 그룹, 자리 가중치 샘플별 순열",
+                  "raw LZMA1 lc=3 lp=0 pb=0 (인라인 range decoder)",
+                  "블롭 2개: [VM 인터프리터 소스, VM 바이트코드]"],
+     "weight": 8},
+    {"id": "luraph_luau_buffer", "name": "Luraph-style Luau buffer envelope", "versions": ["*"], "refs": [],
+     "patterns": [r"return\s+setmetatable\(\{[^\n]{0,200}?(?:buffer\.(?:writeu8|writeu32|readu8|fromstring)|\[=*\[LPH)"],
+     "tail_patterns": [r"\}\s*,\s*\{\s*\}\s*\)\s*:\s*[A-Za-z_]\w*\s*\(\s*\)\s*\(\s*\.\.\.\s*\)\s*;?\s*\Z"],
+     "vm_hints": ["return setmetatable({…buffer.*…},{}):X()(...) 로더 형태", "Luau 전용(buffer 라이브러리) — 일반 Lua 5.1 에서는 실행 불가"],
+     "weight": 4},
+    {"id": "harrylua", "name": "HarryLua VM", "versions": ["v12.0"], "refs": [],
+     "patterns": [r"Protected by HarryLua", r"HarryLua\s+VM\s+v?\d+(?:\.\d+)?",
+                  r"\(getfenv and getfenv\(\)\) or _ENV or _G;\s*local\s+\w+\s*,\s*\w+\s*=\s*string\.char\s*,\s*table\.concat"],
+     "vm_hints": ["문자열 디코더: char=(b-K-(i-1)*STEP)%256 (숫자 배열)",
+                  "opcode 비교가 산술 상수식 (0x2D83-0x2CA0 …)",
+                  "분석툴 이름 검사(Cobalt, ConstantDumper, HttpSpy, Hydroxide, SimpleSpy, TurtleSpy)",
+                  "getrawmetatable / islclosure 환경 프로브"],
+     "weight": 8},
+    {"id": "decompy_trace", "name": "Decompy/unveilr 부분 출력 (중단된 트레이스)", "versions": ["*"], "refs": [],
+     "patterns": [r"Decompy\s*를", r"unveilr"],
+     "tail_patterns": [r"too many operations"],
+     "vm_hints": ["이전 복원기가 연산 한도로 중단한 불완전 출력 — 새 VM이 아님",
+                  "Regex/Regex_2 = buffer.fromstring(LPH 블롭) + writeu32 디코드 진행 덤프",
+                  "원본 보호 스크립트로 재복원 필요"],
+     "weight": 8},
     # structural families (no name; detected by shape, scanned over whole file)
     {"id": "luac_bytecode", "name": "Precompiled Lua bytecode (luac)", "versions": ["5.1", "5.2", "5.3", "5.4"], "refs": [],
      "patterns": [r"\A\x1bLua"], "vm_hints": ["binary chunk – 실행만 가능, 소스 디컴파일 불가"], "weight": 9, "scan": "body"},
@@ -2272,11 +2303,14 @@ VM_PROFILES = [
 ]
 
 
+LURAPH_FAMILY = {"luraph", "femboy_lilac", "luraph_luau_buffer"}
+
 
 def detect_all_vms(source: str) -> list[dict]:
     """여러 난독화기/VM 동시 매칭 (하나만 고르지 않음)"""
     head = source[:8000]
     body = source[:250000]
+    tail = source[-6000:]
     hits = []
     for prof in VM_PROFILES:
         score = 0
@@ -2285,6 +2319,10 @@ def detect_all_vms(source: str) -> list[dict]:
             if re.search(pat, body if ("LPH" in pat or "while" in pat or prof.get("scan") == "body") else head, re.I):
                 score += prof["weight"]
                 matched.append(pat[:40])
+        for pat in prof.get("tail_patterns", []):
+            if re.search(pat, tail, re.I):
+                score += prof["weight"]
+                matched.append("tail:" + pat[:34])
         if score > 0:
             hits.append({
                 "id": prof["id"],
@@ -2319,6 +2357,24 @@ def handle_by_family(source: str, hits: list[dict]) -> dict:
     out = source
     dump_extra = {"families": [h["id"] for h in hits]}
 
+    _ids0 = {h["id"] for h in hits}
+    if _ids0 == {"decompy_trace"}:
+        info = analyze_decompy_trace(source)
+        prog = ", ".join(f"{k}: writeu32 {v['writeu32']}회 / 마지막 offset {v['last_offset']}" for k, v in info["decode_progress"].items())
+        d = dump_constants_and_strings("")
+        d.update(dump_extra)
+        d["decompy_trace"] = info
+        header = (
+            "-- [multi-vm engine] Decompy/unveilr 부분 출력으로 판정\n"
+            "-- 이 파일은 새로운 VM이 아니라, 이전 복원기가 연산 한도(too many operations)로 중단한 불완전 트레이스입니다.\n"
+            f"-- 진행 상황: {prog}\n"
+            "-- 안에 든 LPH 블롭 literal 길이: " + ", ".join(f"{k}={v}" for k, v in info["literals"].items()) + "\n"
+            "-- → 원본 보호 스크립트(LPH 블롭 + 단축사전 포함)를 다시 올리면 정적 디코더로 복원됩니다.\n"
+        )
+        return {"ok": False, "status": "unresolved", "source": header, "dump": d,
+                "steps": ["decompy trace detected (aborted by op limit)"],
+                "mode": "multi:decompy_trace", "hits": hits}
+
     # 공통 안티탬퍼
     out, at_logs = neutralize_anti_tamper(out)
     steps.extend(at_logs)
@@ -2329,11 +2385,11 @@ def handle_by_family(source: str, hits: list[dict]) -> dict:
 
     ids = {h["id"] for h in hits}
 
-    if "luraph" in ids:
+    if ids & LURAPH_FAMILY:
         try:
             structured = peel_lph_layers(out)
             dump_extra["lph_layers"] = [
-                {"kind": L["kind"], "size": L["size"], "raw_head": L.get("raw_head")}
+                {"kind": L["kind"], "size": L["size"], "raw_head": L.get("raw_head"), "variant": L.get("variant")}
                 for L in structured.get("layers") or []
             ]
             if structured.get("interpreter"):
@@ -2352,6 +2408,14 @@ def handle_by_family(source: str, hits: list[dict]) -> dict:
             if peeled:
                 out = max(peeled, key=len)
                 steps.append(f"luraph peel chunks={len(peeled)} (fallback: {e})")
+
+    if "harrylua" in ids:
+        out, hl = decode_harrylua_strings(out)
+        if hl.get("count"):
+            dump_extra["harrylua"] = hl
+            steps.append(f"HarryLua strings decoded={hl['count']} (K={hl['K']}, step={hl['step']})")
+            if hl.get("anti_analysis_names"):
+                steps.append("anti-analysis name checks: " + ", ".join(hl["anti_analysis_names"]))
 
     if "prometheus" in ids or "psu" in ids or "wearedevs" in ids:
         tables = re.findall(r"\{\s*(?:[\"'][^\"']+[\"']\s*,\s*){5,}", out[:100000])
@@ -2404,7 +2468,7 @@ def handle_by_family(source: str, hits: list[dict]) -> dict:
         header_lines.append("-- roblox_env: server stub active (game/workspace/Instance/task/...)")
     header = "\n".join(header_lines) + "\n\n"
 
-    lph_recovered = bool("luraph" in ids and peel_lph(source))
+    lph_recovered = bool((ids & LURAPH_FAMILY) and peel_lph(source))
     partial = (
         out != source
         or bool(d.get("decoded_string_char") or d.get("decoded_hex"))
@@ -2755,8 +2819,136 @@ def try_lzma(raw: bytes) -> Optional[bytes]:
         return None
 
 
-def _lph_body_to_blob(body: str) -> Optional[bytes]:
-    """Decode one LPH long-string body → decompressed bytes (or None)."""
+# ─────────────────────────────────────────────
+# Luraph "shortcut-dictionary base85" 변종 (Femboy/LILAC · Luau buffer 계열)
+#   · 단축문자 10개(공백 포함)가 5글자 그룹으로 정의된 사전 테이블(g / r / B …)로 gsub 확장
+#   · 85자 알파벳 = 출력 가능 문자 95개 − 단축문자 10개 (오름차순 인덱스)
+#   · 5글자 그룹의 자리 가중치(85^0..85^4)가 샘플마다 섞여 있음 → 120 순열 탐색 + LZMA 검증
+#   · 결과: raw LZMA1 (lc=3 lp=0 pb=0) → [VM 인터프리터 소스 / VM 바이트코드]
+#   분석 샘플: LILAC.txt(Femboy v16.3), main_lua.txt, fetch_lua.txt — 블롭 6개 전부 복호 확인
+# ─────────────────────────────────────────────
+_LPH_DICT_RE = re.compile(
+    r'\{((?:\s*(?:\[\"(?:\\.|[^\"\\])*\"\]|\[\'(?:\\.|[^\'\\])*\'\]|[A-Za-z_]\w*)=\"(?:\\.|[^\"\\])*\"\s*,?){10})\}'
+)
+_LPH_DICT_ENT = re.compile(
+    r'(?:\[\"((?:\\.|[^\"\\])*)\"\]|\[\'((?:\\.|[^\'\\])*)\'\]|([A-Za-z_]\w*))=\"((?:\\.|[^\"\\])*)\"'
+)
+
+
+def _lua_unescape_simple(t: str) -> str:
+    out = []
+    i, n = 0, len(t)
+    while i < n:
+        c = t[i]
+        if c == "\\" and i + 1 < n:
+            nx = t[i + 1]
+            if nx.isdigit():
+                j, dgt = i + 1, ""
+                while j < n and len(dgt) < 3 and t[j].isdigit():
+                    dgt += t[j]
+                    j += 1
+                out.append(chr(int(dgt) & 255))
+                i = j
+                continue
+            out.append({"n": "\n", "r": "\r", "t": "\t"}.get(nx, nx))
+            i += 2
+            continue
+        out.append(c)
+        i += 1
+    return "".join(out)
+
+
+def _lph_find_dicts(source: str) -> list[dict]:
+    """소스 전체에서 '1글자 키 → 5글자 값' 10개짜리 단축 사전 테이블을 찾는다."""
+    found: list[dict] = []
+    seen = set()
+    for m in _LPH_DICT_RE.finditer(source):
+        d: dict = {}
+        for e in _LPH_DICT_ENT.finditer(m.group(1)):
+            k = e.group(1) if e.group(1) is not None else (e.group(2) if e.group(2) is not None else e.group(3))
+            d[_lua_unescape_simple(k)] = _lua_unescape_simple(e.group(4))
+        if len(d) != 10 or not all(len(k) == 1 and len(v) == 5 for k, v in d.items()):
+            continue
+        if not all(32 <= ord(c) < 127 for k, v in d.items() for c in k + v):
+            continue
+        sig = tuple(sorted(d.items()))
+        if sig in seen:
+            continue
+        seen.add(sig)
+        found.append(d)
+    return found
+
+
+def _printable_ratio(b: bytes, n: int = 4000) -> float:
+    h = b[:n]
+    if not h:
+        return 0.0
+    return sum(1 for x in h if 32 <= x < 127 or x in (9, 10, 13)) / len(h)
+
+
+def _lph_lzma_stream(raw: bytes) -> Optional[bytes]:
+    try:
+        d = lzma.LZMADecompressor(
+            format=lzma.FORMAT_RAW,
+            filters=[{"id": lzma.FILTER_LZMA1, "lc": 3, "lp": 0, "pb": 0, "dict_size": 1 << 24}],
+        )
+        return d.decompress(raw)
+    except Exception:
+        return None
+
+
+def _b85_words_perm(exp: str, idx: dict, w: tuple) -> bytes:
+    n = len(exp) // 5 * 5
+    out = bytearray(n // 5 * 4)
+    w0, w1, w2, w3, w4 = w
+    g = idx.__getitem__
+    o = 0
+    for i in range(0, n, 5):
+        v = (g(exp[i]) * w0 + g(exp[i + 1]) * w1 + g(exp[i + 2]) * w2
+             + g(exp[i + 3]) * w3 + g(exp[i + 4]) * w4) & 0xFFFFFFFF
+        out[o:o + 4] = v.to_bytes(4, "little")
+        o += 4
+    return bytes(out)
+
+
+def _lph_variant_decode(body: str, dicts: list, hint: Optional[tuple] = None):
+    """LPH 본문 → (압축해제 bytes, info) | (None, None)"""
+    if not dicts or len(body) < 40:
+        return None, None
+    payload = body[4:] if body.startswith("LPH") else body  # 'LPH' + 변종 문자 1개
+    perms = list(itertools.permutations([85 ** k for k in range(5)]))
+    if hint and tuple(hint) in perms:
+        perms.remove(tuple(hint))
+        perms.insert(0, tuple(hint))
+    for d in dicts:
+        alpha = [chr(c) for c in range(32, 127) if chr(c) not in d]
+        if len(alpha) != 85:
+            continue
+        idx = {c: i for i, c in enumerate(alpha)}
+        exp = payload.translate({ord(k): v for k, v in d.items()})
+        if any(c not in idx for c in set(exp)):
+            continue
+        head = exp[:10000]
+        for perm in perms:
+            hraw = _b85_words_perm(head, idx, perm)
+            if hraw[:1] != b"\x00":          # LZMA range-coder 첫 바이트는 항상 0
+                continue
+            hdec = _lph_lzma_stream(hraw)
+            if not hdec or len(hdec) < 64:
+                continue
+            full = _lph_lzma_stream(_b85_words_perm(exp, idx, perm))
+            if full and len(full) > 32:
+                return full, {
+                    "variant": "shortcut-dict-b85+lzma",
+                    "weights": list(perm),
+                    "alphabet": f"{alpha[0]!r}..{alpha[-1]!r} ({len(alpha)})",
+                    "shortcut_keys": "".join(sorted(d)),
+                }
+    return None, None
+
+
+def _lph_body_to_blob_legacy(body: str) -> Optional[bytes]:
+    """Decode one LPH long-string body → decompressed bytes (or None). (표준 ascii85 + raw LZMA1)"""
     if len(body) < 40:
         return None
     # Prefer little-endian (v14.7+); fall back to big-endian for older public samples
@@ -2776,69 +2968,158 @@ def _lph_body_to_blob(body: str) -> Optional[bytes]:
     return None
 
 
-def peel_lph(source: str) -> list[str]:
-    """Extract and decode LPH long-string payloads (v14.7 envelope and older).
+def _lph_body_to_blob_ex(body: str, dicts: Optional[list] = None, hint: Optional[tuple] = None):
+    """변종(단축사전) 먼저, 실패하면 레거시 ascii85. → (bytes|None, info|None)"""
+    if dicts:
+        blob, info = _lph_variant_decode(body, dicts, hint)
+        if blob:
+            return blob, info
+    blob = _lph_body_to_blob_legacy(body)
+    return blob, ({"variant": "ascii85+lzma"} if blob else None)
 
-    v14.7 layout after peel:
-      literal 1 → VM interpreter as plain loadable Lua (~40 KB)
-      literal 2 → VM bytecode blob for the original script
-    We return any text that looks like Lua source (the interpreter). Bytecode
-    blobs are not returned as source but their presence is useful for the
-    sandbox path (loadstring capture / runtime dump).
-    """
-    recovered: list[str] = []
-    # Match [=[LPH…]=] / [[LPH…]] including variant magic chars after LPH
+
+def _lph_body_to_blob(body: str, dicts: Optional[list] = None) -> Optional[bytes]:
+    return _lph_body_to_blob_ex(body, dicts)[0]
+
+
+@lru_cache(maxsize=2)
+def _lph_collect(source: str) -> tuple:
+    """소스의 모든 LPH 블롭을 한 번만 복호 (결과 캐시: 수 MB 샘플은 한 번에 수 초 걸림)."""
+    layers: list[dict] = []
+    dicts = _lph_find_dicts(source)
+    hint = None
     for m in re.finditer(r"\[(=*)\[(LPH[\s\S]*?)\]\1\]", source):
-        body = m.group(2)
-        blob = _lph_body_to_blob(body)
+        blob, info = _lph_body_to_blob_ex(m.group(2), dicts, hint)
         if not blob:
             continue
-        # Prefer UTF-8 text that looks like a Lua VM interpreter
-        for enc in ("utf-8", "latin-1"):
-            try:
-                text = blob.decode(enc)
-            except Exception:
-                continue
-            hits = sum(1 for k in ("function", "local", "return", "end", "setmetatable") if k in text)
-            if hits >= 2 and not text.startswith("\x1b"):
-                recovered.append(text)
-                break
+        if info and info.get("weights"):
+            hint = tuple(info["weights"])
+        kind, text = "unknown", None
+        if blob[:4] in (b"\x1bLua", b"\x1bLJ"):
+            kind = "bytecode"
         else:
-            # Keep a short marker so callers know a binary layer existed
-            if blob[:4] in (b"\x1bLua", b"\x1bLJ") or len(blob) > 10_000:
-                recovered.append(
-                    f"-- [decomrap:lph-bytecode layer size={len(blob)} magic={blob[:4]!r}]\n"
-                )
+            if _printable_ratio(blob) >= 0.85:
+                for enc in ("utf-8", "latin-1"):
+                    try:
+                        t = blob.decode(enc)
+                    except Exception:
+                        continue
+                    if sum(1 for k in ("function", "local", "return", "end", "setmetatable") if k in t) >= 2 \
+                            and not t.startswith("\x1b"):
+                        kind, text = "interpreter", t
+                        break
+            if kind == "unknown" and len(blob) > 10_000:
+                kind = "bytecode"
+        layers.append({"kind": kind, "size": len(blob), "text": text,
+                       "raw_head": blob[:32].hex(), "magic": blob[:4], "variant": info})
+    return tuple(layers)
+
+
+def peel_lph(source: str) -> list[str]:
+    """Extract and decode LPH long-string payloads (v14.7 envelope, older, and shortcut-dict variant).
+
+    After peel:
+      interpreter layer → VM interpreter as plain loadable Lua (returned as text)
+      bytecode layer    → VM bytecode blob (only a short marker is returned)
+    """
+    recovered: list[str] = []
+    for L in _lph_collect(source):
+        if L["kind"] == "interpreter" and L.get("text"):
+            recovered.append(L["text"])
+        elif L["kind"] == "bytecode":
+            recovered.append(
+                f"-- [decomrap:lph-bytecode layer size={L['size']} magic={L['magic']!r}]\n"
+            )
     return recovered
 
 
 def peel_lph_layers(source: str) -> dict:
-    """Structured peel for v14.7: separate interpreter source vs bytecode layers."""
-    layers: list[dict] = []
-    for m in re.finditer(r"\[(=*)\[(LPH[\s\S]*?)\]\1\]", source):
-        body = m.group(2)
-        blob = _lph_body_to_blob(body)
-        if not blob:
-            continue
-        kind = "unknown"
-        text = None
-        if blob[:4] in (b"\x1bLua", b"\x1bLJ"):
-            kind = "bytecode"
-        else:
-            for enc in ("utf-8", "latin-1"):
-                try:
-                    t = blob.decode(enc)
-                except Exception:
-                    continue
-                if sum(1 for k in ("function", "local", "return", "end") if k in t) >= 2:
-                    kind = "interpreter"
-                    text = t
-                    break
-            if kind == "unknown" and len(blob) > 10_000:
-                kind = "bytecode"
-        layers.append({"kind": kind, "size": len(blob), "text": text, "raw_head": blob[:32].hex()})
+    """Structured peel: separate interpreter source vs bytecode layers."""
+    layers = [dict(L) for L in _lph_collect(source)]
     interp = next((L["text"] for L in layers if L["kind"] == "interpreter" and L.get("text")), None)
     return {"layers": layers, "interpreter": interp, "n_bytecode": sum(1 for L in layers if L["kind"] == "bytecode")}
+
+
+
+# ─────────────────────────────────────────────
+# HarryLua VM (v12.0) — 정적 문자열 복호
+#   decoder:  char = (byte − K − (i−1)·STEP) mod 256   (숫자 배열 → 문자열)
+#   샘플: protected_harrylua_lua_2.txt — 환경 키(string/table/getfenv …)와 분석툴 이름 검사 문자열이 전부 이 방식
+# ─────────────────────────────────────────────
+_HARRY_DEC_RE = re.compile(
+    r"local function ([A-Za-z_]\w*)\(([A-Za-z_]\w*)\)\s*local ([A-Za-z_]\w*)=\{\};\s*"
+    r"for ([A-Za-z_]\w*)=1,#\2 do \3\[\4\]=([A-Za-z_]\w*)\(\(\2\[\4\]-(?:\((\d+)-(\d+)\)|(\d+))-\(\4-1\)\*(\d+)\)%256\);\s*"
+    r"end;\s*return ([A-Za-z_]\w*)\(\3\);\s*end"
+)
+_HARRY_ANTI_TOOLS = {"Cobalt", "ConstantDumper", "HttpSpy", "Hydroxide", "SimpleSpy", "TurtleSpy"}
+
+
+def _lua_quote(s: str) -> str:
+    out = ['"']
+    for ch in s:
+        o = ord(ch)
+        if ch == '"':
+            out.append('\\"')
+        elif ch == "\\":
+            out.append("\\\\")
+        elif ch == "\n":
+            out.append("\\n")
+        elif 32 <= o < 127:
+            out.append(ch)
+        else:
+            out.append("\\%03d" % (o & 255))
+    out.append('"')
+    return "".join(out)
+
+
+def decode_harrylua_strings(source: str) -> tuple[str, dict]:
+    """HarryLua 문자열 디코더 호출  NAME({n,n,…})  →  "문자열"  로 치환."""
+    m = _HARRY_DEC_RE.search(source)
+    if not m:
+        return source, {}
+    name = m.group(1)
+    K = (int(m.group(6)) - int(m.group(7))) if m.group(6) else int(m.group(8))
+    step = int(m.group(9))
+    call = re.compile(re.escape(name) + r"\(\{([\d,\s]+)\}\)")
+    decoded: list[str] = []
+
+    def repl(mm):
+        try:
+            arr = [int(x) for x in mm.group(1).split(",") if x.strip()]
+            s = "".join(chr((v - K - i * step) % 256) for i, v in enumerate(arr))
+        except Exception:
+            return mm.group(0)
+        decoded.append(s)
+        return _lua_quote(s)
+
+    out = call.sub(repl, source)
+    return out, {
+        "decoder": name,
+        "K": K,
+        "step": step,
+        "count": len(decoded),
+        "strings": sorted(set(decoded))[:80],
+        "anti_analysis_names": sorted({s for s in decoded if s in _HARRY_ANTI_TOOLS}),
+    }
+
+
+# ─────────────────────────────────────────────
+# Decompy / unveilr 부분 출력 (샌드박스 트레이스가 연산 한도로 중단된 파일)
+# ─────────────────────────────────────────────
+def analyze_decompy_trace(source: str) -> dict:
+    lits = re.findall(r'local\s+(Regex\w*)\s*=\s*buffer\.fromstring\s*"((?:\\.|[^"\\])*)"', source)
+    patches = re.findall(r"buffer\.writeu32\(\s*(Regex\w*)\s*,\s*(\d+)\s*,\s*\d+\s*\)", source)
+    per: dict = {}
+    for name, off in patches:
+        p = per.setdefault(name, {"writeu32": 0, "last_offset": 0})
+        p["writeu32"] += 1
+        p["last_offset"] = max(p["last_offset"], int(off))
+    return {
+        "literals": {n: len(v) for n, v in lits},
+        "decode_progress": per,
+        "aborted_by_op_limit": bool(re.search(r"too many operations", source[-600:])),
+    }
+
 
 
 # ─────────────────────────────────────────────
@@ -2875,7 +3156,7 @@ def our_deobfuscate(source: str, analysis: Analysis) -> dict:
     if hits:
         multi = handle_by_family(source, hits)
         # also peel luraph if present
-        if any(h["id"] == "luraph" for h in hits):
+        if any(h["id"] in LURAPH_FAMILY for h in hits):
             peeled = peel_lph(source)
             if peeled:
                 best = structural_cleanup(max(peeled, key=len))
@@ -3271,7 +3552,7 @@ def _format_verified(src: str) -> tuple[str, str]:
 
 def _static_candidates(source: str, hits: list[dict]) -> list[tuple[str, str]]:
     cands: list[tuple[str, str]] = []
-    if any(h["id"] == "luraph" for h in hits) or "LPH" in source[:200000] or re.search(
+    if any(h["id"] in LURAPH_FAMILY for h in hits) or "LPH" in source[:200000] or re.search(
         r"Luraph Obfuscator v\d+|This file was protected using Luraph", source[:4000], re.I
     ):
         # Prefer structured peel (interpreter vs bytecode) for v14.7+
