@@ -2337,10 +2337,28 @@ VM_PROFILES = [
      "patterns": [r"string\.char\s*\(\s*(?:\d+\s*,\s*){8,}"], "vm_hints": ["숫자 배열로 숨긴 문자열"], "weight": 3, "scan": "body"},
     {"id": "xor_decrypt", "name": "XOR string decryptor", "versions": ["*"], "refs": [],
      "patterns": [r"bxor[\s\S]{0,200}string\.(?:byte|char)|string\.(?:byte|char)[\s\S]{0,200}bxor"], "vm_hints": ["런타임 복호화 – 샌드박스가 복호화 문자열을 덤프"], "weight": 4, "scan": "body"},
+    {"id": "luraph_v15_1", "name": "Luraph v15.1 buffer/metatable VM", "versions": ["15.1"],
+     "refs": ["https://github.com/terrorlua/obfuscator-samples/tree/main/Luraph/v15.1",
+              "https://github.com/ServerDeadd/Luraph-v15.1-Deobfuscator"],
+     "patterns": [
+         r"This file was protected using Luraph Obfuscator v15\.1",
+         r"return setmetatable\(\{",
+         r"buffer\.(?:fromstring|readu8|writeu8|readu32|writeu32|create|copy|tostring)",
+         r"bit32\.(?:band|bor|bxor|bnot|lshift|rshift)",
+         r"\[=\[LPH[?%&#$!/:-]"
+     ],
+     "vm_hints": [
+         "v15.1: return setmetatable({...}) shell with buffer.* + bit32.* API table",
+         "payload in long-bracket LPH? / LPH% stream (buffer-backed, not dual base85+LZMA like v14.7)",
+         "lazy constant decrypt (LPH_ENCSTR / LPH_ENCFUNC style) requires live sandbox for full lift",
+         "dispatch is flattened while/if-tree over virtual opcodes; anti-tamper LPH_CRASH paths present"
+     ],
+     "weight": 12, "scan": "body"},
 ]
 
 
-LURAPH_FAMILY = {"luraph", "femboy_lilac", "luraph_luau_buffer", "luraph_v14_dispatch", "luraph_v15_buffer_dispatch"}
+
+LURAPH_FAMILY = {"luraph", "femboy_lilac", "luraph_luau_buffer", "luraph_v14_dispatch", "luraph_v15_buffer_dispatch", "luraph_v15_1"}
 
 
 def detect_all_vms(source: str) -> list[dict]:
@@ -3943,6 +3961,228 @@ def generate_lua_source_v147(instrs: list, strings: list, meta: dict) -> str:
     return "\n".join(out)
 
 
+
+# ═══════════════════════════════════════════════════════════════
+# Luraph v15.1 static recovery engine (buffer/metatable VM)
+# Full live decrypt needs Luau sandbox; this path does offline peel + surface
+# ═══════════════════════════════════════════════════════════════
+
+def detect_luraph_v151(source: str) -> bool:
+    head = source[:2500]
+    if re.search(r"Luraph Obfuscator v15\.1\b", head):
+        return True
+    if "return setmetatable({" in head and re.search(r"buffer\.(?:fromstring|readu8|writeu8)", source[:12000]):
+        if "LPH" in source[:200000] or re.search(r"\[=\[LPH", source[:80000]):
+            return True
+    return False
+
+
+def _extract_lph_brackets_v15(source: str) -> list:
+    """v15.x long-bracket LPH payloads (any = depth)."""
+    out = []
+    for m in re.finditer(r"\[(=*)\[(LPH.*?)\]\1\]", source, re.S):
+        out.append(m.group(2))
+    return out
+
+
+def _decode_base85_stream(payload: str, drop: int = 5) -> bytes:
+    data = payload[drop - 1:] if len(payload) >= drop else payload
+    if data.startswith("LPH") and len(data) > 4:
+        # skip LPH + one marker char when present (LPH? / LPH! / LPH%)
+        if len(data) > 4 and not (33 <= ord(data[3]) <= 126 and data[3].isalnum()):
+            data = data[4:]
+        else:
+            data = data[3:]
+    data = data.replace("z", "!!!!!")
+    out = bytearray()
+    n = len(data)
+    i = 0
+    while i + 5 <= n:
+        chunk = data[i:i + 5]
+        if any(ord(c) < 33 or ord(c) > 117 for c in chunk):
+            i += 1
+            continue
+        b1, b2, b3, b4, b5 = (ord(c) for c in chunk)
+        value = ((b5 - 33) + (b4 - 33) * 85 + (b3 - 33) * 7225
+                 + (b2 - 33) * 614125 + (b1 - 33) * 52200625)
+        out += struct.pack("<I", value & 0xFFFFFFFF)
+        i += 5
+    return bytes(out)
+
+
+def _try_lzma_variants(raw: bytes):
+    if not raw:
+        return None
+    synth = bytes([3]) + struct.pack("<I", 1 << 24) + b"\xff" * 8 + raw
+    for candidate in (raw, synth, b"\x5d\x00\x00\x80\x00" + raw, raw[1:], raw[2:]):
+        try:
+            return lzma.decompress(candidate)
+        except Exception:
+            continue
+    return None
+
+
+def _scan_printable_runs(data: bytes, limit: int = 4000) -> list:
+    out = []
+    i, n = 0, len(data)
+    while i < n and len(out) < limit:
+        if 32 <= data[i] < 127:
+            j = i
+            while j < n and 32 <= data[j] < 127:
+                j += 1
+            if j - i >= 4:
+                s = data[i:j].decode("ascii", errors="ignore")
+                if s not in out:
+                    out.append(s)
+            i = j
+        else:
+            i += 1
+    return out
+
+
+def _xor_peel(data: bytes, max_keys: int = 16) -> list:
+    """Try single-byte XOR keys; keep runs that yield high ASCII ratio."""
+    results = []
+    for key in range(1, 256):
+        dec = bytes(b ^ key for b in data[: min(len(data), 200000)])
+        printable = sum(1 for b in dec if 32 <= b < 127 or b in (9, 10, 13))
+        ratio = printable / max(1, len(dec))
+        if ratio < 0.75:
+            continue
+        runs = _scan_printable_runs(dec, limit=200)
+        # prefer runs with words
+        score = sum(1 for r in runs if re.search(r"[A-Za-z]{4,}", r))
+        if score >= 3:
+            results.append((score, key, runs, dec))
+        if len(results) >= max_keys:
+            break
+    results.sort(key=lambda x: -x[0])
+    return results[:5]
+
+
+def peel_luraph_v151(source: str) -> dict:
+    steps = []
+    payloads = _extract_lph_brackets_v15(source)
+    steps.append(f"LPH long-bracket 개수={len(payloads)}")
+    apis = sorted(set(re.findall(r"\b(?:buffer|bit32|string|table|math)\.\w+", source[:20000])))
+    steps.append(f"stdlib 별칭={len(apis)} → {', '.join(apis[:12])}")
+    blobs = []
+    for idx, p in enumerate(payloads[:6]):
+        raw = _decode_base85_stream(p, drop=5)
+        steps.append(f"payload[{idx}] base85 → {len(raw)} B")
+        dec = _try_lzma_variants(raw)
+        if dec:
+            steps.append(f"payload[{idx}] lzma 성공 → {len(dec)} B")
+            blobs.append(("lzma", dec))
+        else:
+            # XOR heuristic on base85 output
+            xors = _xor_peel(raw)
+            if xors:
+                score, key, runs, dec = xors[0]
+                steps.append(f"payload[{idx}] xor key={key} score={score} runs={len(runs)}")
+                blobs.append(("xor", dec))
+            else:
+                steps.append(f"payload[{idx}] 압축해제 실패 — raw 보관")
+                blobs.append(("raw", raw))
+    return {
+        "ok": bool(payloads or apis),
+        "payloads": len(payloads),
+        "blobs": blobs,
+        "apis": apis,
+        "steps": steps,
+        "pow2": re.search(r"\{\[0\]=1,2,4,8,16,32,64,128", source[:4000]) is not None,
+    }
+
+
+def recover_luraph_v151(source: str) -> dict:
+    """Luraph v15.1 복원: 탐지 → LPH 버퍼 추출 → 문자열/API 표면 → 부분 리프트."""
+    logs = []
+    t0 = time.time()
+
+    def log(stage, name, ok, message, detail=""):
+        logs.append({
+            "stage": stage, "name": name, "ok": ok,
+            "message": message, "detail": (detail or "")[:2000],
+        })
+
+    if not detect_luraph_v151(source):
+        log("detect", "luraph_v151", False, "Luraph v15.1 아님")
+        return {
+            "success": False, "status": "unsupported", "source": None,
+            "tool_used": "luraph_v151_engine", "warning": "Luraph v15.1 시그니처 없음",
+            "logs": logs, "dump": {}, "obfuscator": "unknown", "version": None,
+        }
+
+    log("detect", "luraph_v151", True, "Luraph v15.1 시그니처 일치")
+    peel = peel_luraph_v151(source)
+    for s in peel["steps"]:
+        log("peel", "v151", True, s)
+
+    strings = []
+    for kind, blob in peel.get("blobs") or []:
+        if not isinstance(blob, (bytes, bytearray)):
+            continue
+        strings.extend(_scan_printable_runs(bytes(blob), limit=2500))
+    seen = set()
+    uniq = []
+    for s in strings:
+        if s not in seen and len(s) >= 4:
+            seen.add(s)
+            uniq.append(s)
+    strings = uniq[:2500]
+    log("decode", "strings", True, f"출력 가능 문자열={len(strings)}")
+    apis = peel.get("apis") or []
+    log("decode", "apis", True, f"API={len(apis)}")
+
+    lines = [
+        "-- Luraph v15.1 복원 결과 (Decomrap 정적 엔진)",
+        f"-- 원본 크기={len(source)}B  LPH 페이로드={peel.get('payloads')}  문자열={len(strings)}",
+        "-- 참고: v15.1은 실행 시점 상수 복호화(lazy decrypt)를 씀.",
+        "-- 이 패스는 셸 API 목록 + LPH 버퍼에서 뽑은 문자열 표면을 출력함.",
+        "-- 완전한 제어흐름/레지스터 리프트는 라이브 Luau 샌드박스 경로가 필요함.",
+        "",
+        "-- ──── 셸 stdlib / buffer API 별칭 ────",
+    ]
+    for a in apis:
+        lines.append(f"--   {a}")
+    if peel.get("pow2"):
+        lines.append("--   pow2 테이블 감지 (디스패치 헬퍼)")
+    lines.append("")
+    lines.append("-- ──── LPH 버퍼 출력 가능 문자열 ────")
+    lines.append("local __S = {")
+    for i, s in enumerate(strings[:1000]):
+        lines.append(f"  [{i}] = {json.dumps(s)},")
+    lines.append("}")
+    lines.append("")
+    lines.append("-- ──── 구조 메모 ────")
+    lines.append("-- VM 형태: return setmetatable({ ... API 맵 ... }, 메타테이블)")
+    lines.append("-- 페이로드: buffer.fromstring / readu8 / writeu8 기반 바이트코드 스트림")
+    lines.append("-- 안티탬퍼: 환경 프로브 → 크래시/스핀 (동적 실행 전 격리 필요)")
+    lines.append("-- 다음 단계: 클로저 메이커 훅 + 라이브 상수 페치로 전체 소스 리프트")
+    lines.append("")
+    lines.append("return __S")
+
+    final = "\n".join(lines)
+    log("done", "recover", True, f"소요={time.time()-t0:.2f}s 결과={len(final)}B")
+    return {
+        "success": True,
+        "status": "ok" if strings else "partial",
+        "source": final,
+        "tool_used": "luraph_v151_engine",
+        "warning": "정적 표면 복원 — 라이브 상수 복호화는 이 경로에 없음" if strings else "문자열 추출 실패",
+        "logs": logs,
+        "dump": {
+            "string_count": len(strings),
+            "decrypted_strings": strings[:150],
+            "apis": apis,
+            "payloads": peel.get("payloads"),
+            "pow2_table": bool(peel.get("pow2")),
+        },
+        "obfuscator": "Luraph",
+        "version": "15.1",
+    }
+
+
 def recover_luraph_v147(source: str) -> dict:
     """Dedicated L14.7 path: peel → surface decode → opcode lift → Lua emit."""
     logs = []
@@ -4041,6 +4281,12 @@ def recover(source: str, forced: Optional[list[dict]] = None) -> dict:
 
     def log(stage, name, ok, msg, detail=""):
         logs.append({"stage": stage, "name": name, "ok": ok, "message": msg, "detail": detail})
+
+    # Dedicated Luraph v15.1 path — buffer/metatable VM surface recovery
+    if detect_luraph_v151(source) and not forced:
+        r151 = recover_luraph_v151(source)
+        if r151.get("source"):
+            return r151
 
     # Dedicated Luraph v14.7 path (merged engine) — peel → lift → source
     if detect_luraph_v147(source) and not forced:
