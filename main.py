@@ -1737,12 +1737,15 @@ _COMPILE_CACHE_LOCK = threading.Lock()
 
 def compile_check(src: str, name: str = "src") -> dict:
     """Bounded real Lua syntax check. Results are memoized by content hash."""
+    # 대형 Luraph/VM 페이로드는 구문검증 자체를 스킵 (워커 제한시간 소진 방지)
+    if len(src) > 120_000 or ("Luraph Obfuscator" in src[:2000] and len(src) > 40_000):
+        return {"ok": False, "error": "skipped: large/Luraph source", "name": name, "skipped": True}
     key = hashlib.sha256(src.encode("latin-1", "replace")).hexdigest()
     with _COMPILE_CACHE_LOCK:
         cached = _COMPILE_CACHE.get(key)
     if cached is not None:
         return dict(cached)
-    r = _call([{"op": "compile", "src": _b64(src)}], wall=6)
+    r = _call([{"op": "compile", "src": _b64(src)}], wall=4)
     res = (r.get("results") or [None])[0]
     if not res or "ok" not in res:
         return {"ok": None, "error": r.get("error") or (res or {}).get("fatal") or "compiler unavailable",
@@ -4040,20 +4043,21 @@ def _scan_printable_runs(data: bytes, limit: int = 4000) -> list:
     return out
 
 
-def _xor_peel(data: bytes, max_keys: int = 16) -> list:
-    """Try single-byte XOR keys; keep runs that yield high ASCII ratio."""
+def _xor_peel(data: bytes, max_keys: int = 8) -> list:
+    """Try single-byte XOR keys on a bounded prefix; keep high-ASCII runs."""
     results = []
-    for key in range(1, 256):
-        dec = bytes(b ^ key for b in data[: min(len(data), 200000)])
+    sample = data[: min(len(data), 32768)]
+    for key in range(1, 64):  # 좁은 키 공간 — 전체 255 스캔은 대형 페이로드에서 폭주
+        dec = bytes(b ^ key for b in sample)
         printable = sum(1 for b in dec if 32 <= b < 127 or b in (9, 10, 13))
         ratio = printable / max(1, len(dec))
-        if ratio < 0.75:
+        if ratio < 0.80:
             continue
-        runs = _scan_printable_runs(dec, limit=200)
-        # prefer runs with words
+        runs = _scan_printable_runs(dec, limit=80)
         score = sum(1 for r in runs if re.search(r"[A-Za-z]{4,}", r))
         if score >= 3:
-            results.append((score, key, runs, dec))
+            full = bytes(b ^ key for b in data[: min(len(data), 200000)])
+            results.append((score, key, runs, full))
         if len(results) >= max_keys:
             break
     results.sort(key=lambda x: -x[0])
@@ -4314,6 +4318,53 @@ def recover(source: str, forced: Optional[list[dict]] = None) -> dict:
 
     if source.startswith("\x1bLua") or source.startswith("\x1bLJ"):
         steps.append("precompiled bytecode input (luac/LuaJIT) – 소스 디컴파일 불가, 실행만 시도")
+
+    # Luraph 대형 VM: 구문검증/샌드박스 스킵 (제한시간 내 무한대기 방지)
+    _lph_fast = (
+        "Luraph Obfuscator" in source[:2000]
+        or detect_luraph_v151(source)
+        or detect_luraph_v147(source)
+        or any(h.get("id", "").startswith("luraph") for h in hits)
+    )
+    if _lph_fast and len(source) > 50_000:
+        log(3, "원본 컴파일", True, "스킵 — Luraph 대형 VM (정적 경로)", f"size={len(source)}")
+        steps.append("Luraph 대형 VM: 구문검증/샌드박스 스킵")
+        # 정적 후보만 돌리고 조기 반환 시도
+        static = _static_candidates(source, hits)
+        for kind, text_cand in static:
+            ok, usable, _ = _compiles(text_cand) if len(text_cand) < 80_000 else (False, text_cand, "too large")
+            if ok:
+                steps.append(f"static {kind} peel OK ({len(text_cand)}B)")
+                return {
+                    "success": True,
+                    "status": "ok",
+                    "source": usable,
+                    "tool_used": f"static:{kind}",
+                    "warning": "Luraph 대형 VM — 샌드박스 미실행",
+                    "logs": logs,
+                    "dump": {},
+                    "obfuscator": analysis.obfuscator,
+                    "version": analysis.version,
+                }
+        # 전용 엔진이 이미 위에서 처리 못 했으면 정적 리포트
+        log(4, "샌드박스 실행(덤프)", True, "스킵 — Luraph 대형 VM")
+        report = [
+            "-- Luraph 대형 스크립트 정적 경로 (구문검증 타임아웃 회피)",
+            f"-- size={len(source)} hits=" + ", ".join(f"{h['id']}:{h['score']}" for h in hits[:8]),
+            "-- 전용 v14.7 / v15.1 엔진이 시그니처를 못 잡았거나 forced 모드입니다.",
+        ]
+        return {
+            "success": False,
+            "status": "partial",
+            "source": "\n".join(report),
+            "tool_used": "luraph_static_skip",
+            "warning": "구문검증/샌드박스 스킵됨",
+            "logs": logs,
+            "dump": {},
+            "obfuscator": analysis.obfuscator,
+            "version": analysis.version,
+        }
+
     run_ok, run_src, cnote = _compiles(source)
     log(3, "원본 컴파일", run_ok, "OK" if run_ok else f"실패: {cnote}", cnote if run_ok else "")
     if cnote and run_ok:
