@@ -3592,6 +3592,198 @@ def _trace_source(res: dict, hits: list[dict]) -> str:
     return "\n".join(out) + "\n"
 
 
+
+# ─────────────────────────────────────────────────────────────────────────────
+# VM restoration core (static, per-sample semantics; no guessed opcode numbers)
+# ─────────────────────────────────────────────────────────────────────────────
+# These are architecture profiles, not claims that every obfuscator uses the
+# same bytecode. A profile only selects an analysis strategy; opcode semantics
+# are inferred from the submitted sample itself.
+VM_ARCHITECTURES = [
+    {"id": "stack_dispatch", "name": "Stack dispatcher", "patterns": [r"stack\s*\[\s*(?:sp|top)", r"\bsp\s*=\s*sp\s*[+-]"], "strategy": "stack data-flow"},
+    {"id": "register_dispatch", "name": "Register VM", "patterns": [r"\bR\s*\[\s*\w+\s*\]", r"\breg(?:ister)?s?\s*\[\s*\w+\s*\]"], "strategy": "register data-flow"},
+    {"id": "handler_table", "name": "Handler table", "patterns": [r"\bhandlers?\s*\[\s*\w+\s*\]", r"\bdispatch\s*\[\s*\w+\s*\]"], "strategy": "handler table resolution"},
+    {"id": "closure_dispatch", "name": "Closure VM", "patterns": [r"function\s*\([^)]*\)\s*return\s+\w+\s*\(", r"return\s+function\s*\([^)]*\).*?end"], "strategy": "closure/prototype mapping"},
+    {"id": "computed_dispatch", "name": "Computed dispatch", "patterns": [r"\bpc\s*=\s*pc\s*[+-]", r"\bip\s*=\s*ip\s*[+-]", r"\bcode\s*\[\s*(?:pc|ip)"],
+     "strategy": "program-counter and branch recovery"},
+    {"id": "flattened_state", "name": "Flattened state machine", "patterns": [r"\bstate\s*==?\s*\d+", r"\bwhile\s+true\s+do", r"\brepeat[\s\S]{0,300}\buntil\b"], "strategy": "state transition graph"},
+    {"id": "threaded_dispatch", "name": "Threaded dispatch", "patterns": [r"\(\s*\w+\s*\[\s*\w+\s*\]\s*\)\s*\(", r"\bopcodeHandlers?\s*\["], "strategy": "threaded handler graph"},
+    {"id": "superinstruction", "name": "Superinstruction VM", "patterns": [r"superinstruction", r"\bOP_[A-Z0-9_]+", r"\bopcode\s*%\s*\d+"], "strategy": "compound operation splitting"},
+    {"id": "parallel_operands", "name": "Parallel operand arrays", "patterns": [r"\b(?:OP|INS|CODE|ARG)[123]?\s*\[\s*\w+\s*\]", r"\b[A-Za-z_]\w*\s*,\s*[A-Za-z_]\w*\s*=\s*\{\s*\},\s*\{\s*\}"], "strategy": "structure-of-arrays reconstruction"},
+    {"id": "bytecode_loader", "name": "Embedded bytecode loader", "patterns": [r"loadstring\s*\(", r"\bload\s*\(", r"string\.byte\s*\(", r"buffer\.read"], "strategy": "loader/payload layer extraction"},
+]
+
+
+
+LURAPH_VERSION_ENGINES = {
+    "14.7": {
+        "id": "luraph_v14_7",
+        "name": "Luraph v14.7 restoration pipeline",
+        "stages": [
+            "sample-local envelope and dictionary detection",
+            "base85/range payload extraction and LZMA stream probing",
+            "interpreter and bytecode layer separation",
+            "dispatcher and prototype/closure structure analysis",
+            "sample-local opcode semantic inference",
+            "control-flow and expression reconstruction",
+            "compiler validation and fidelity report",
+        ],
+        "support": "experimental: exact source recovery depends on the sample's payload layout and runtime-built VM state",
+    }
+}
+
+
+def _safe_findall(pattern: str, text: str, flags=re.I):
+    try:
+        return list(re.finditer(pattern, text, flags))
+    except re.error:
+        return []
+
+
+def _infer_vm_semantics(source: str) -> list[dict]:
+    """Infer operation families from handler bodies; never assumes stable opcode IDs."""
+    rules = [
+        ("MOVE", r"(?:\w+\s*\[[^\]]+\]\s*=\s*\w+\s*\[[^\]]+\])"),
+        ("LOAD_CONSTANT", r"(?:\w+\s*\[[^\]]+\]\s*=\s*(?:constants?|const|K)\s*\["),
+        ("ADD", r"=\s*[^;\n]+(?:\[[^\]]+\])?\s*\+\s*[^;\n]+"),
+        ("SUB", r"=\s*[^;\n]+(?:\[[^\]]+\])?\s*-\s*[^;\n]+"),
+        ("MUL", r"=\s*[^;\n]+(?:\[[^\]]+\])?\s*\*\s*[^;\n]+"),
+        ("DIV", r"=\s*[^;\n]+(?:\[[^\]]+\])?\s*/\s*[^/\n]"),
+        ("CONCAT", r"=\s*[^;\n]+\.\.\s*[^;\n]+"),
+        ("CALL", r"\w+\s*\([^()\n]*\)"),
+        ("RETURN", r"\breturn\b"),
+        ("JUMP", r"\b(?:pc|ip)\s*=\s*(?:pc|ip)\s*[+-]"),
+        ("CONDITIONAL_BRANCH", r"\bif\b[\s\S]{0,100}\bthen\b"),
+        ("CLOSURE", r"\bfunction\s*\("),
+        ("TABLE_GET", r"=\s*\w+\s*\[[^\]]+\]"),
+        ("TABLE_SET", r"\w+\s*\[[^\]]+\]\s*="),
+    ]
+    found = []
+    seen = set()
+    for name, pat in rules:
+        matches = _safe_findall(pat, source[:500000])
+        if matches:
+            # Report counts and short evidence only. Overlapping generic patterns
+            # are useful as hints, not as proof of an exact opcode mapping.
+            key = name
+            if key not in seen:
+                found.append({"operation": name, "evidence_count": len(matches),
+                              "evidence": [source[m.start():min(m.end(), m.start()+140)].replace("\n", " ") for m in matches[:3]]})
+                seen.add(key)
+    return found
+
+
+def analyze_vm_structure(source: str) -> dict:
+    """Extract dispatch candidates, state variables, handler labels and operation evidence."""
+    text_src = source[:1_500_000]
+    arch_hits = []
+    for arch in VM_ARCHITECTURES:
+        matches = []
+        for pat in arch["patterns"]:
+            n = len(_safe_findall(pat, text_src))
+            if n:
+                matches.append({"pattern": pat, "count": n})
+        if matches:
+            arch_hits.append({"id": arch["id"], "name": arch["name"],
+                              "strategy": arch["strategy"], "matches": matches,
+                              "score": sum(x["count"] for x in matches)})
+
+    dispatch_patterns = [
+        ("while_true", r"while\s+true\s+do"),
+        ("repeat_loop", r"\brepeat\b[\s\S]{0,1000}\buntil\b"),
+        ("opcode_if", r"\bif\s+\w+\s*(?:==|~=|<=|>=|<|>)\s*(?:0x[\da-f]+|\d+|\w+)\s+then"),
+        ("opcode_switch", r"\b(?:handlers?|dispatch|ops|opcodeHandlers?)\s*\[\s*\w+\s*\]"),
+        ("pc_fetch", r"\b(?:local\s+)?\w+\s*=\s*\w+\s*\[\s*(?:pc|ip)\s*\]"),
+    ]
+    dispatch = []
+    for name, pat in dispatch_patterns:
+        ms = _safe_findall(pat, text_src)
+        if ms:
+            dispatch.append({"kind": name, "count": len(ms),
+                             "samples": [text_src[m.start():min(m.end(), m.start()+180)].replace("\n", " ") for m in ms[:5]]})
+
+    # Recover candidate opcode labels from explicit comparisons and table keys.
+    opcode_values = []
+    for pat in (r"\b(?:opcode|op|ins|instruction)\s*(?:==|~=)\s*(0x[0-9a-fA-F]+|\d+)",
+                r"\[\s*(0x[0-9a-fA-F]+|\d+)\s*\]\s*=\s*function"):
+        for m in _safe_findall(pat, text_src):
+            v = m.group(1)
+            if v not in opcode_values:
+                opcode_values.append(v)
+    opcode_values = opcode_values[:256]
+
+    # Candidate PC/register/stack names based on common assignments.
+    identifiers = {}
+    for label, pat in (
+        ("pc", r"\b(local\s+)?([A-Za-z_]\w*)\s*=\s*\2\s*[+-]\s*\d+"),
+        ("stack_pointer", r"\b(local\s+)?([A-Za-z_]\w*)\s*=\s*\2\s*[+-]\s*1"),
+        ("register_table", r"\b([A-Za-z_]\w*)\s*\[\s*[A-Za-z_]\w*\s*\]\s*="),
+    ):
+        vals = []
+        for m in _safe_findall(pat, text_src):
+            name = m.group(2) if label in ("pc", "stack_pointer") else m.group(1)
+            if name not in vals:
+                vals.append(name)
+        identifiers[label] = vals[:20]
+
+    ops = _infer_vm_semantics(text_src)
+    confidence = min(0.95, 0.15 + 0.12 * len(arch_hits) + 0.08 * len(dispatch) + (0.12 if opcode_values else 0))
+    if not dispatch:
+        confidence = min(confidence, 0.35)
+
+    return {
+        "architecture_profiles": arch_hits,
+        "dispatch": dispatch,
+        "opcode_candidates": opcode_values,
+        "identifiers": identifiers,
+        "operation_evidence": ops,
+        "confidence": round(confidence, 2),
+        "limitations": [
+            "Opcode numbers are sample-specific; no global opcode map is assumed.",
+            "Operation evidence is heuristic until operands and control-flow edges are data-flow verified.",
+            "A dispatch report is not equivalent to original-source recovery.",
+        ],
+    }
+
+
+def render_vm_analysis_lua(analysis: dict, version: Optional[str] = None) -> str:
+    """Produce a downloadable, valid Lua analysis artifact without fabricating source."""
+    lines = [
+        "-- Decomrap VM restoration report",
+        "-- This is an analysis artifact, not the original source.",
+        "-- Version hint: " + (version or "unknown"),
+        "-- Confidence: " + str(analysis.get("confidence", 0)),
+        "",
+        "-- Architecture candidates:",
+    ]
+    for item in analysis.get("architecture_profiles", []):
+        lines.append("-- * " + item["name"] + " | strategy=" + item["strategy"] +
+                     " | score=" + str(item["score"]))
+    if not analysis.get("architecture_profiles"):
+        lines.append("-- * no strong architecture profile detected")
+    lines += ["", "-- Dispatch evidence:"]
+    for item in analysis.get("dispatch", []):
+        lines.append("-- * " + item["kind"] + " x" + str(item["count"]))
+        for sample in item.get("samples", [])[:3]:
+            lines.append("--   " + sample[:180])
+    lines += ["", "-- Opcode candidates (sample-local): " +
+              (", ".join(analysis.get("opcode_candidates", [])) or "none")]
+    lines += ["", "-- Operation evidence:"]
+    for op in analysis.get("operation_evidence", []):
+        lines.append("-- * " + op["operation"] + " evidence=" + str(op["evidence_count"]))
+        for sample in op.get("evidence", [])[:2]:
+            lines.append("--   " + sample[:180])
+    lines += ["", "-- Limitations:"]
+    for item in analysis.get("limitations", []):
+        lines.append("-- * " + item)
+    lines += ["", "return {", '  status = "analysis_only",',
+              '  version = ' + _lua_quote(version or "unknown") + ",",
+              '  confidence = ' + str(analysis.get("confidence", 0)) + ",",
+              '  opcodes = {' + ", ".join(_lua_quote(x) for x in analysis.get("opcode_candidates", [])) + "},",
+              "}"]
+    return "\n".join(lines) + "\n"
+
+
 def recover(source: str, forced: Optional[list[dict]] = None) -> dict:
     logs: list[dict] = []
 
@@ -3603,6 +3795,32 @@ def recover(source: str, forced: Optional[list[dict]] = None) -> dict:
     log(1, "코드 분석 / VM 감지", True,
         f"{analysis.obfuscator} {analysis.version or ''} conf={analysis.confidence:.0%} complexity={analysis.complexity}",
         "hits: " + ", ".join(f"{h['id']}:{h['score']}" for h in hits[:8]))
+
+    vm_structure = analyze_vm_structure(source)
+    if analysis.obfuscator == "Luraph" or any(h.get("id") in LURAPH_FAMILY for h in hits):
+        vkey = "14.7" if (analysis.version or "").startswith("14.7") else None
+        if vkey:
+            vm_structure["version_engine"] = LURAPH_VERSION_ENGINES[vkey]
+        try:
+            lph_layers = peel_lph_layers(source)
+            vm_structure["lph_envelope"] = {
+                "layer_count": len(lph_layers.get("layers") or []),
+                "bytecode_layer_count": lph_layers.get("n_bytecode", 0),
+                "interpreter_extracted": bool(lph_layers.get("interpreter")),
+                "interpreter_size": len(lph_layers.get("interpreter") or ""),
+                "layers": [
+                    {"kind": item.get("kind"), "size": item.get("size"),
+                     "variant": item.get("variant")}
+                    for item in (lph_layers.get("layers") or [])[:30]
+                ],
+            }
+        except Exception as exc:
+            vm_structure["lph_envelope"] = {"error": str(exc)[:240]}
+    log(1, "VM 구조 분석", bool(vm_structure.get("dispatch") or vm_structure.get("architecture_profiles")),
+        f"architectures={len(vm_structure.get('architecture_profiles') or [])} "
+        f"dispatch={len(vm_structure.get('dispatch') or [])} "
+        f"opcode_candidates={len(vm_structure.get('opcode_candidates') or [])}",
+        "operation evidence: " + ", ".join(x["operation"] for x in vm_structure.get("operation_evidence", [])))
 
     probe_info = probe()
     if not probe_info.get("available"):
@@ -3682,12 +3900,17 @@ def recover(source: str, forced: Optional[list[dict]] = None) -> dict:
     elif sandbox_res.get("trace") or sandbox_res.get("prints") or sandbox_res.get("strings"):
         kind = "trace"
         out_src = _trace_source(sandbox_res, hits)
+    elif vm_structure.get("dispatch") or vm_structure.get("architecture_profiles") or strong_hits:
+        kind = "vm-analysis"
+        out_src = render_vm_analysis_lua(vm_structure, analysis.version)
+        steps.append("VM 구조/핸들러 정적 분석 — 원본 소스 대신 분석용 Lua 리포트 생성")
 
     header = ["-- Decomrap v3 — " + {
         "loadstring-layer": "loadstring 레이어에서 복원한 소스",
         "lph-envelope": "Luraph envelope(base85+LZMA) 복원 소스",
         "trace": "실행 트레이스 재구성 (원본 아님)",
         "plain": "정리된 소스 (난독화 아님)",
+        "vm-analysis": "VM 구조 분석 리포트 (원본 복원 아님)",
         None: "복원 실패",
     }[kind],
         "-- detected: " + (", ".join(f"{h['name']}" for h in hits[:5]) or analysis.obfuscator)]
@@ -3713,7 +3936,7 @@ def recover(source: str, forced: Optional[list[dict]] = None) -> dict:
 
     if kind in ("loadstring-layer", "lph-envelope", "plain") and chk.get("ok"):
         status = "complete"
-    elif kind in ("trace", "loadstring-layer", "lph-envelope", "plain"):
+    elif kind in ("trace", "loadstring-layer", "lph-envelope", "plain", "vm-analysis"):
         status = "partial"
     else:
         status = "unresolved"
@@ -3723,6 +3946,9 @@ def recover(source: str, forced: Optional[list[dict]] = None) -> dict:
     if status == "partial" and kind == "trace":
         warning = ("VM 보호 스크립트라서 원본 문장은 복원하지 못했고, 실행 트레이스로 재구성했습니다. "
                    "print/API 호출/URL/복호화 문자열은 정확하지만 변수명·제어흐름은 원본과 다릅니다.")
+    elif status == "partial" and kind == "vm-analysis":
+        warning = ("VM 구조 분석 리포트입니다. 원본 코드 복원은 아닙니다. "
+                   "opcode/operand/control-flow 의미를 샘플별로 검증해야 합니다.")
     elif status == "partial":
         warning = "복원 소스가 컴파일 검증을 통과하지 못했습니다."
     elif status == "unresolved":
@@ -3743,6 +3969,8 @@ def recover(source: str, forced: Optional[list[dict]] = None) -> dict:
         "extra_proxies": sandbox_res.get("extra_proxies"),
         "trace_excerpt": to_text((sandbox_res.get("trace") or "")[:6000]),
         "families": [h["id"] for h in hits],
+        "vm_structure": vm_structure,
+        "vm_architectures": VM_ARCHITECTURES,
     })
     if rt_strings:
         dump["strings"] = rt_strings[:250] + [s for s in dump.get("strings", []) if s not in set(rt_strings)][:100]
@@ -3812,7 +4040,7 @@ def save_run(filename: str, result: dict, source: str) -> str:
 # FastAPI
 # ─────────────────────────────────────────────
 
-app = FastAPI(title="Decomrap", version="3.0.0")
+app = FastAPI(title="Decomrap", version="4.0.0")
 
 
 def _check_admin(token: Optional[str]):
@@ -4239,9 +4467,11 @@ def health():
     p = probe()
     return {
         "ok": True,
-        "version": "3.0.0",
+        "version": "4.0.0",
         "lua_runtime": p,
         "vm_profiles": len(VM_PROFILES),
+        "vm_architectures": len(VM_ARCHITECTURES),
+        "version_engines": list(LURAPH_VERSION_ENGINES),
         "roblox_env": True,
         "server_side_only": True,
     }
@@ -4430,8 +4660,60 @@ def list_vms():
             }
             for p in VM_PROFILES
         ],
+        "architectures": VM_ARCHITECTURES,
+        "version_engines": LURAPH_VERSION_ENGINES,
         "stored_at": str(DATA_DIR / "vm_profiles.json"),
     }
+
+
+@app.post("/vm/inspect")
+async def inspect_vm(request: Request):
+    """Return sample-local VM structure evidence and a downloadable Lua report."""
+    content_type = request.headers.get("content-type", "")
+    if "application/json" in content_type:
+        body = await request.json()
+        source = body.get("source") or ""
+    elif "multipart" in content_type:
+        form = await request.form()
+        upload = form.get("file")
+        if upload:
+            raw = await upload.read()
+            source = raw.decode("latin-1")
+        else:
+            source = form.get("source") or ""
+    else:
+        source = (await request.body()).decode("latin-1", errors="replace")
+    if not source.strip():
+        raise HTTPException(400, "empty source")
+    report = analyze_vm_structure(source)
+    analysis = analyze_code(source)
+    artifact = render_vm_analysis_lua(report, analysis.version)
+    return JSONResponse({
+        "version": analysis.version,
+        "obfuscator": analysis.obfuscator,
+        "vm_structure": report,
+        "download": "/vm/report.lua",
+        "report_lua": artifact,
+    })
+
+
+@app.post("/vm/report.lua")
+async def vm_report_download(request: Request):
+    content_type = request.headers.get("content-type", "")
+    if "application/json" in content_type:
+        body = await request.json()
+        source = body.get("source") or ""
+    else:
+        source = (await request.body()).decode("latin-1", errors="replace")
+    if not source.strip():
+        raise HTTPException(400, "empty source")
+    report = analyze_vm_structure(source)
+    analysis = analyze_code(source)
+    artifact = render_vm_analysis_lua(report, analysis.version)
+    return PlainTextResponse(
+        artifact, media_type="text/plain; charset=utf-8",
+        headers={"Content-Disposition": 'attachment; filename="vm_restore_report.lua"'}
+    )
 
 
 @app.post("/detect")
@@ -4466,6 +4748,7 @@ async def detect_only(request: Request):
             "confidence": getattr(analysis, "confidence", None),
             "features": getattr(analysis, "features", None),
             "notes": getattr(analysis, "notes", None),
+            "vm_structure": analyze_vm_structure(src),
         }
     except Exception:
         return {"hits": hits, "count": len(hits)}
