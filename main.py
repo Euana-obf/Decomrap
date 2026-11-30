@@ -2323,12 +2323,20 @@ VM_PROFILES = [
                   "원본 보호 스크립트로 재복원 필요"],
      "weight": 8},
     # Luraph generation-specific VM layouts observed in supplied samples.
+    {"id": "luraph_v14_legacy_closure_vm", "name": "Luraph v14.4/v14.6 legacy closure VM", "versions": ["14.4.2", "14.6"], "refs": [],
+     "patterns": [r"This file was protected using Luraph Obfuscator v14\.(?:4(?:\.2)?|6)\b"],
+     "vm_hints": ["LPH base85 envelope with big-endian >I4 word packing", "legacy closure/table VM wrapper", "transport peel is distinct from bytecode decryption and lifting"], "weight": 12, "scan": "body"},
     {"id": "luraph_v14_dispatch", "name": "Luraph v14.x dispatch VM", "versions": ["14.4", "14.6", "14.7"], "refs": [],
-     "patterns": [r"This file was protected using Luraph Obfuscator v14\.", r"LPH[#&$!]"],
+     "patterns": [r"This file was protected using Luraph Obfuscator v14\."],
      "vm_hints": ["LPH envelope + generated helper table", "register/operand-array dispatcher", "Luau numeric literals and control-flow extensions"], "weight": 9, "scan": "body"},
     {"id": "luraph_v15_buffer_dispatch", "name": "Luraph v15.x buffer dispatcher", "versions": ["15.0", "15.2"], "refs": [],
      "patterns": [r"This file was protected using Luraph Obfuscator v15\.", r"buffer\.(?:fromstring|writeu32|readu8)"],
      "vm_hints": ["buffer-backed bytecode reader", "setmetatable VM helper table", "numeric opcode dispatcher"], "weight": 9, "scan": "body"},
+    {"id": "luraph_cross_version_static_vm", "name": "Luraph cross-version static VM registry",
+     "versions": ["13.x", "14.x", "15.x", "16.x", "unknown"],
+     "refs": [], "patterns": [r"This file was protected using Luraph Obfuscator v(?:13|14|15|16)\\.", r"Luraph Obfuscator v\\d+"],
+     "vm_hints": ["version header registry", "conservative string/API extraction", "static VM structure inventory", "verified per-version opcode lifters take precedence"],
+     "weight": 6, "scan": "body"},
     # structural families (no name; detected by shape, scanned over whole file)
     {"id": "luac_bytecode", "name": "Precompiled Lua bytecode (luac)", "versions": ["5.1", "5.2", "5.3", "5.4"], "refs": [],
      "patterns": [r"\A\x1bLua"], "vm_hints": ["binary chunk – 실행만 가능, 소스 디컴파일 불가"], "weight": 9, "scan": "body"},
@@ -2344,11 +2352,7 @@ VM_PROFILES = [
      "refs": ["https://github.com/terrorlua/obfuscator-samples/tree/main/Luraph/v15.1",
               "https://github.com/ServerDeadd/Luraph-v15.1-Deobfuscator"],
      "patterns": [
-         r"This file was protected using Luraph Obfuscator v15\.1",
-         r"return setmetatable\(\{",
-         r"buffer\.(?:fromstring|readu8|writeu8|readu32|writeu32|create|copy|tostring)",
-         r"bit32\.(?:band|bor|bxor|bnot|lshift|rshift)",
-         r"\[=\[LPH[?%&#$!/:-]"
+         r"This file was protected using Luraph Obfuscator v15\.1\b"
      ],
      "vm_hints": [
          "v15.1: return setmetatable({...}) shell with buffer.* + bit32.* API table",
@@ -2361,7 +2365,7 @@ VM_PROFILES = [
 
 
 
-LURAPH_FAMILY = {"luraph", "femboy_lilac", "luraph_luau_buffer", "luraph_v14_dispatch", "luraph_v15_buffer_dispatch", "luraph_v15_1"}
+LURAPH_FAMILY = {"luraph", "femboy_lilac", "luraph_luau_buffer", "luraph_v14_legacy_closure_vm", "luraph_v14_dispatch", "luraph_v15_buffer_dispatch", "luraph_v15_1", "luraph_cross_version_static_vm"}
 
 
 def detect_all_vms(source: str) -> list[dict]:
@@ -3758,8 +3762,9 @@ _TAG_STRING_V147 = 0x36
 
 
 def detect_luraph_v147(source: str) -> bool:
-    if "Luraph Obfuscator v14.7" in source[:2000]:
-        return True
+    explicit = re.search(r"Luraph Obfuscator v([0-9.]+)", source[:2000], re.I)
+    if explicit:
+        return explicit.group(1) == "14.7"
     if "LPH" not in source:
         return False
     if "52200625" not in source and "*614125" not in source:
@@ -3972,8 +3977,9 @@ def generate_lua_source_v147(instrs: list, strings: list, meta: dict) -> str:
 
 def detect_luraph_v151(source: str) -> bool:
     head = source[:2500]
-    if re.search(r"Luraph Obfuscator v15\.1\b", head):
-        return True
+    explicit = re.search(r"Luraph Obfuscator v([0-9.]+)", head, re.I)
+    if explicit:
+        return explicit.group(1) == "15.1"
     if "return setmetatable({" in head and re.search(r"buffer\.(?:fromstring|readu8|writeu8)", source[:12000]):
         if "LPH" in source[:200000] or re.search(r"\[=\[LPH", source[:80000]):
             return True
@@ -4209,6 +4215,7 @@ def recover_luraph_v147(source: str) -> dict:
     if not peel["ok"]:
         log("peel", "envelope", False, peel.get("error") or "peel failed")
         surface = decode_bytecode_surface_v147(source.encode("latin-1", errors="replace")[:2_000_000])
+        handler_inventory = _luraph_handler_inventory(source)
         lines = [
             "-- Decomrap L14.7 static report (peel incomplete)",
             f"-- source_bytes={len(source)}",
@@ -4218,6 +4225,10 @@ def recover_luraph_v147(source: str) -> dict:
         ]
         for s in (surface.get("strings") or [])[:40]:
             lines.append(f"--   {json.dumps(s)[:120]}")
+        lines.append(f"-- extracted handler candidates={handler_inventory.get('handler_count', 0)}")
+        lines.append("-- numeric handler keys=" + ", ".join(map(str, handler_inventory.get("numeric_handler_keys", [])[:200])))
+        lines.append("-- handler inventory (structural only):")
+        lines.append("-- " + json.dumps(handler_inventory.get("handlers", [])[:100], ensure_ascii=True, separators=(",", ":"))[:30000])
         lines.append("-- top opcodes:")
         for op, cnt in (surface.get("top_opcodes") or [])[:15]:
             name = OPCODES_V147.get(op, (f"OP{op}",))[0]
@@ -4226,7 +4237,8 @@ def recover_luraph_v147(source: str) -> dict:
                 "tool_used": "luraph_v147_engine|peel-fail",
                 "warning": "envelope peel failed; static report only",
                 "logs": logs, "dump": {"strings": surface.get("strings", [])[:80],
-                                       "string_count": surface.get("string_count")},
+                                       "string_count": surface.get("string_count"),
+                                       "vm_handler_inventory": handler_inventory},
                 "obfuscator": "Luraph", "version": "14.7"}
 
     vm_src, bytecode = peel["vm_source"], peel["bytecode"]
@@ -4280,8 +4292,673 @@ def recover_luraph_v147(source: str) -> dict:
 
 
 
+
+# ═══════════════════════════════════════════════════════════════
+# Luraph v14.4.x / v14.6 static VM registration + envelope inspector
+# ═══════════════════════════════════════════════════════════════
+
+def detect_luraph_v14_legacy(source: str) -> bool:
+    return bool(re.search(
+        r"This file was protected using Luraph Obfuscator v14\.(?:4(?:\.2)?|6)\b",
+        source[:1200], re.I
+    ))
+
+
+def _lph_v14_decode_payload(payload: str) -> bytes:
+    """Decode the v14.4/v14.6 wrapper's 5-char base85 groups.
+    The wrapper strips the four-byte LPH marker, expands 'z' to five
+    zero-digit characters, and string.pack('>I4', value) writes big-endian.
+    This only peels the transport encoding; it does not decrypt the VM blob.
+    """
+    data = re.sub(r"\s+", "", payload)
+    if data.startswith("LPH") and len(data) >= 4:
+        data = data[4:]
+    data = data.replace("z", "!!!!!")
+    out = bytearray()
+    for pos in range(0, len(data) - 4, 5):
+        group = data[pos:pos + 5]
+        if len(group) != 5:
+            break
+        digits = [ord(ch) - 33 for ch in group]
+        if any(d < 0 or d >= 85 for d in digits):
+            continue
+        value = 0
+        for digit in digits:
+            value = value * 85 + digit
+        out.extend(struct.pack(">I", value & 0xFFFFFFFF))
+    return bytes(out)
+
+
+def _lph_blob_strings(blob: bytes, min_len: int = 4, limit: int = 160) -> list[str]:
+    found, seen = [], set()
+    for match in re.finditer(rb"[\x20-\x7e]{%d,}" % min_len, blob):
+        try:
+            value = match.group().decode("ascii")
+        except Exception:
+            continue
+        if value not in seen:
+            seen.add(value)
+            found.append(value[:240])
+            if len(found) >= limit:
+                break
+    return found
+
+
+def analyze_luraph_v14_legacy(source: str) -> dict:
+    header = re.search(r"Luraph Obfuscator v([0-9.]+)", source[:1200], re.I)
+    version = header.group(1) if header else "14.x"
+    payloads = re.findall(r"\[(=*)\[(LPH[\s\S]*?)\]\1\]", source)
+    blobs = []
+    for idx, (_, payload) in enumerate(payloads[:8]):
+        decoded = _lph_v14_decode_payload(payload)
+        blobs.append({
+            "index": idx,
+            "encoded_chars": len(payload),
+            "decoded_bytes": len(decoded),
+            "decoded_prefix_hex": decoded[:32].hex(),
+            "decoded_ascii_strings": _lph_blob_strings(decoded, limit=30),
+            "transport_decode_only": True,
+        })
+
+    # Handler/helper structure is reported as candidates, not assumed semantics.
+    helper_names = re.findall(r"\b([A-Za-z_]\w*)\s*=\s*function\s*\(", source)
+    api_names = sorted(set(re.findall(
+        r"\b(?:string|table|math|bit32|coroutine|buffer)\.([A-Za-z_]\w*)", source
+    )))
+    equality_ops = []
+    for token in re.findall(r"\b[A-Za-z_]\w*\s*==\s*(0[xX][0-9a-fA-F_]+|0[bB][01_]+|\d+)", source):
+        try:
+            equality_ops.append(int(token.replace("_", ""), 0))
+        except ValueError:
+            pass
+    range_ops = []
+    for token in re.findall(r"\b[A-Za-z_]\w*\s*<=?\s*(0[xX][0-9a-fA-F_]+|0[bB][01_]+|\d+)", source):
+        try:
+            range_ops.append(int(token.replace("_", ""), 0))
+        except ValueError:
+            pass
+
+    if version.startswith("14.4"):
+        layout = "v14.4.2 legacy closure/table VM"
+    elif version.startswith("14.6"):
+        layout = "v14.6 legacy closure/table VM"
+    else:
+        layout = "Luraph v14 legacy VM"
+
+    return {
+        "version": version,
+        "layout": layout,
+        "payload_count": len(payloads),
+        "payloads": blobs,
+        "helper_function_count": len(helper_names),
+        "helper_function_names_sample": helper_names[:100],
+        "standard_api_names": api_names,
+        "numeric_dispatch_equality_candidates": sorted(set(x for x in equality_ops if 0 <= x <= 65535)),
+        "numeric_dispatch_range_candidates": sorted(set(x for x in range_ops if 0 <= x <= 65535)),
+        "buffer_api_calls": len(re.findall(r"\bbuffer\.[A-Za-z_]\w*", source)),
+        "vm_families_registered": ["luraph_v14_legacy_closure_vm", "luraph_v14_dispatch"],
+        "execution_performed": False,
+        "limitations": [
+            "LPH base85 transport layer decoded only; payload bytes remain encrypted/packed.",
+            "Opcode equality/range values are candidates, not verified opcode meanings.",
+            "Original identifiers, control-flow graph and exact source statements are not recoverable from this report alone.",
+        ],
+    }
+
+
+def recover_luraph_v14_legacy(source: str) -> dict:
+    report = analyze_luraph_v14_legacy(source)
+    version = report["version"]
+    lines_out = [
+        f"-- Decomrap — Luraph v{version} static VM recovery report",
+        "-- This is a structural report, not reconstructed original source.",
+        f"-- VM layout: {report['layout']}",
+        f"-- Payloads: {report['payload_count']}",
+        f"-- Helper functions: {report['helper_function_count']}",
+        "-- Transport decode: v14 big-endian base85 groups; payload encryption/packing remains.",
+        "",
+        "-- API surface: " + ", ".join(report["standard_api_names"][:100]),
+        "-- Dispatch equality candidates: " + ", ".join(map(str, report["numeric_dispatch_equality_candidates"][:160])),
+        "-- Dispatch range candidates: " + ", ".join(map(str, report["numeric_dispatch_range_candidates"][:160])),
+    ]
+    for blob in report["payloads"]:
+        lines_out.extend([
+            "",
+            f"-- Payload {blob['index']}: encoded={blob['encoded_chars']} chars decoded={blob['decoded_bytes']} bytes",
+            f"-- Prefix hex: {blob['decoded_prefix_hex']}",
+        ])
+        for value in blob["decoded_ascii_strings"][:20]:
+            lines_out.append("-- String candidate: " + value.replace("\n", " ")[:200])
+    lines_out.extend(["", "-- Limitations:"])
+    lines_out.extend("-- " + item for item in report["limitations"])
+    return {
+        "success": False,
+        "status": "partial",
+        "source": "\n".join(lines_out) + "\n",
+        "tool_used": "luraph_v14_legacy_static_vm",
+        "warning": "v14 payload transport was decoded and VM structure registered, but the encrypted bytecode has not been lifted into original Lua statements.",
+        "obfuscator": "Luraph",
+        "version": version,
+        "dump": {"luraph_vm_analysis": report},
+        "logs": [
+            {"stage": "detect", "name": "Luraph v14 legacy VM", "ok": True, "message": f"v{version} matched"},
+            {"stage": "peel", "name": "LPH base85", "ok": True, "message": f"{report['payload_count']} payload(s) inspected"},
+            {"stage": "lift", "name": "VM bytecode", "ok": False, "message": "bytecode encryption/format not yet resolved"},
+        ],
+    }
+
+
+
+
+# ═══════════════════════════════════════════════════════════════
+# Luraph cross-version static VM registry (v13.x–v16.x and unknown)
+# ═══════════════════════════════════════════════════════════════
+
+def detect_luraph_version(source: str) -> Optional[str]:
+    """Read the explicit Luraph header without guessing from VM syntax."""
+    m = re.search(r"Luraph Obfuscator\s+v([0-9]+(?:\.[0-9]+){0,3})", source[:3000], re.I)
+    return m.group(1) if m else None
+
+
+def _lua_string_literals(source: str, limit: int = 600) -> list[str]:
+    """Extract plausible plaintext strings; skip encoded LPH payload blocks."""
+    out, seen = [], set()
+    for m in re.finditer(r"\\[(=*)\\[(.*?)\\]\\1\\]", source, re.S):
+        value = m.group(2)
+        if value.startswith("LPH") or len(value) > 512 or re.search(r"\\bfunction\\b|\\breturn\\b", value):
+            continue
+        if len(value) >= 3 and value not in seen:
+            seen.add(value)
+            out.append(value[:240])
+            if len(out) >= limit:
+                return out
+    for m in re.finditer(r"""(['"])((?:\\\\.|(?!\\1)[^\\\\])*)\\1""", source):
+        raw = m.group(2)
+        try:
+            value = bytes(raw, "utf-8").decode("unicode_escape")
+        except Exception:
+            value = raw
+        if len(value) < 3 or value.startswith("LPH"):
+            continue
+        alpha_ratio = sum(ch.isalpha() for ch in value) / max(1, len(value))
+        if len(value) >= 8 and alpha_ratio < 0.20:
+            continue
+        if value not in seen:
+            seen.add(value)
+            out.append(value[:240])
+            if len(out) >= limit:
+                break
+    return out
+
+
+def analyze_luraph_cross_version(source: str) -> dict:
+    """Version-agnostic structural inventory. No protected code is executed."""
+    version = detect_luraph_version(source) or "unknown"
+    head = source[:50000]
+    payload_matches = list(re.finditer(r"\[(=*)\[(LPH[\s\S]*?)\]\1\]", source))
+    payloads = []
+    for i, m in enumerate(payload_matches[:20]):
+        body = m.group(2)
+        payloads.append({
+            "index": i, "offset": m.start(), "encoded_chars": len(body),
+            "marker": body[:8], "long_bracket_depth": len(m.group(1)),
+        })
+
+    strings = _lua_string_literals(source, 3000)
+    api_calls = sorted(set(re.findall(
+        r"\b(string|table|math|bit32|buffer|coroutine|utf8|debug|os)\.([A-Za-z_]\w*)",
+        source
+    )))
+    api_calls = [a + "." + b for a, b in api_calls]
+    function_names = re.findall(
+        r"\b([A-Za-z_]\w*)\s*=\s*function\s*\(", source
+    )
+    keyed_functions = re.findall(
+        r"\[\s*(?:([0-9]+)|(['\"])(.*?)\2)\s*\]\s*=\s*function\s*\(", source
+    )
+    numeric_constants = []
+    for token in re.findall(r"(?<![\w.])(0[xX][0-9a-fA-F_]+|0[bB][01_]+|\d{1,8})(?![\w.])", source):
+        try:
+            n = int(token.replace("_", ""), 0)
+            if 0 <= n <= 65535:
+                numeric_constants.append(n)
+        except ValueError:
+            pass
+
+    features = {
+        "setmetatable_dispatch": "setmetatable" in source,
+        "buffer_api": bool(re.search(r"\bbuffer\.(?:fromstring|readu8|readu16|readu32|writeu8)", source)),
+        "bit32_api": "bit32." in source,
+        "loadstring_layer": "loadstring" in source,
+        "string_pack": "string.pack" in source,
+        "closure_table_vm": bool(re.search(r"\[\s*\d+\s*\]\s*=\s*function", source)),
+        "long_bracket_payloads": bool(payloads),
+        "task_or_roblox_api": bool(re.search(r"\b(task|game|workspace|Instance)\.", source)),
+    }
+    if version.startswith("14."):
+        family = "luraph-v14-legacy-or-dispatch-vm"
+    elif version.startswith("15."):
+        family = "luraph-v15-buffer-or-table-vm"
+    elif version.startswith("13."):
+        family = "luraph-v13-legacy-vm"
+    elif version.startswith("16."):
+        family = "luraph-v16-vm-unverified"
+    else:
+        family = "luraph-unknown-version-vm"
+
+    return {
+        "version": version, "family": family, "source_bytes": len(source.encode("utf-8", "replace")),
+        "payloads": payloads, "payload_count": len(payload_matches),
+        "function_count": len(re.findall(r"\bfunction\b", source)),
+        "named_function_assignments": function_names[:500],
+        "numeric_keyed_function_count": len(keyed_functions),
+        "api_calls": api_calls, "string_count": len(strings), "strings": strings,
+        "numeric_constant_candidates": sorted(set(numeric_constants))[:1000],
+        "features": features, "execution_performed": False,
+        "recovery_level": "static-structure-only",
+        "limitations": [
+            "VM opcode semantics and operand layouts are not inferred from numeric constants alone.",
+            "Encrypted/compressed LPH payloads require the exact version-specific decoder and key schedule.",
+            "A source-level control-flow reconstruction requires verified opcode semantics and runtime state.",
+        ],
+    }
+
+
+
+# ═══════════════════════════════════════════════════════════════
+# Luraph VM handler extraction and control-flow inventory
+# ═══════════════════════════════════════════════════════════════
+
+def _lua_lex_tokens(source: str) -> list[dict]:
+    """Small Lua/Luau lexer preserving offsets; strings/comments are opaque."""
+    tokens = []
+    i, n = 0, len(source)
+    while i < n:
+        c = source[i]
+        if c.isspace():
+            i += 1
+            continue
+        if source.startswith("--", i):
+            # Long comment: --[=[ ... ]=]
+            m = re.match(r'--\[(=*)\[', source[i:])
+            if m:
+                close = "]" + m.group(1) + "]"
+                j = source.find(close, i + m.end())
+                i = n if j < 0 else j + len(close)
+            else:
+                j = source.find("\n", i + 2)
+                i = n if j < 0 else j + 1
+            continue
+        if c in "'\"":
+            q, j = c, i + 1
+            while j < n:
+                if source[j] == "\\":
+                    j += 2
+                elif source[j] == q:
+                    j += 1
+                    break
+                else:
+                    j += 1
+            tokens.append({"v": source[i:j], "s": i, "e": j, "kind": "string"})
+            i = j
+            continue
+        if c == "[":
+            m = re.match(r'\[(=*)\[', source[i:])
+            if m:
+                close = "]" + m.group(1) + "]"
+                j = source.find(close, i + m.end())
+                j = n if j < 0 else j + len(close)
+                tokens.append({"v": source[i:j], "s": i, "e": j, "kind": "string"})
+                i = j
+                continue
+        if c.isalpha() or c == "_":
+            j = i + 1
+            while j < n and (source[j].isalnum() or source[j] == "_"):
+                j += 1
+            tokens.append({"v": source[i:j], "s": i, "e": j, "kind": "id"})
+            i = j
+            continue
+        if c.isdigit():
+            j = i + 1
+            while j < n and (source[j].isalnum() or source[j] in "._"):
+                j += 1
+            tokens.append({"v": source[i:j], "s": i, "e": j, "kind": "number"})
+            i = j
+            continue
+        op = next((x for x in ("...", "..", "==", "~=", "<=", ">=", "::", "//", "<<", ">>") if source.startswith(x, i)), None)
+        if op:
+            tokens.append({"v": op, "s": i, "e": i + len(op), "kind": "symbol"})
+            i += len(op)
+        else:
+            tokens.append({"v": c, "s": i, "e": i + 1, "kind": "symbol"})
+            i += 1
+    return tokens
+
+
+def _lua_function_end(tokens: list[dict], start_index: int) -> Optional[int]:
+    """Return token index of matching `end` for a function token."""
+    depth, repeat_depth = 0, 0
+    for k in range(start_index, len(tokens)):
+        v = tokens[k]["v"]
+        if v == "function":
+            depth += 1
+        elif v == "if":
+            depth += 1
+        elif v == "do":
+            depth += 1
+        elif v == "repeat":
+            depth += 1
+            repeat_depth += 1
+        elif v == "until":
+            if repeat_depth:
+                depth -= 1
+                repeat_depth -= 1
+        elif v == "end":
+            depth -= 1
+            if depth == 0:
+                return k
+    return None
+
+
+def _luraph_handler_inventory(source: str, limit: int = 1200) -> dict:
+    """Extract top-level table function entries and summarize their VM behavior."""
+    toks = _lua_lex_tokens(source)
+    handlers = []
+    seen = set()
+    # Locate [constant] = function(...) and identifier = function(...) entries.
+    for i, tok in enumerate(toks):
+        if tok["v"] != "function":
+            continue
+        key, name, lhs_start = None, None, tok["s"]
+        if i >= 3 and toks[i-1]["v"] == "=":
+            if toks[i-2]["kind"] == "number":
+                key = toks[i-2]["v"]
+                if i >= 5 and toks[i-3]["v"] == "[" and toks[i-4]["v"] == "]":
+                    lhs_start = toks[i-4]["s"]
+            elif toks[i-2]["kind"] == "id":
+                name = toks[i-2]["v"]
+                lhs_start = toks[i-2]["s"]
+        # Exact bracket form [123] = function has tokens [ 123 ] = function.
+        if i >= 4 and toks[i-1]["v"] == "=" and toks[i-2]["v"] == "]" and toks[i-3]["kind"] == "number" and toks[i-4]["v"] == "[":
+            key = toks[i-3]["v"]
+            lhs_start = toks[i-4]["s"]
+        end_i = _lua_function_end(toks, i)
+        if end_i is None:
+            continue
+        body_start = tok["e"]
+        body_end = toks[end_i]["s"]
+        # Ignore deeply nested function expressions; inventory assignment-level handlers.
+        prefix = source[max(0, lhs_start-100):lhs_start]
+        if key is None and name is None:
+            continue
+        ident = (key, name, lhs_start)
+        if ident in seen:
+            continue
+        seen.add(ident)
+        body = source[body_start:body_end]
+        params = ""
+        if i + 1 < len(toks) and toks[i+1]["v"] == "(":
+            par = i + 2
+            while par < len(toks) and toks[par]["v"] != ")":
+                par += 1
+            if par < len(toks):
+                params = source[toks[i+1]["s"]:toks[par]["e"]]
+        # Summaries are candidates, not semantic opcode claims.
+        thresholds = re.findall(r'\b(?:if|elseif)\s+([^;\n]{1,100}?)\s+then', body)
+        table_refs = sorted(set(re.findall(r'\b(?:[A-Za-z_]\w*)\s*\[\s*(\d{1,4})\s*\]', body)), key=lambda x: int(x))
+        api_refs = sorted(set(re.findall(r'\b(buffer|bit32|string|table|math|coroutine|utf8)\.([A-Za-z_]\w*)', body)))
+        returns = len(re.findall(r'\breturn\b', body))
+        ops = sorted(set(re.findall(r'(?<![<>=~])(?:==|~=|<=|>=|//|<<|>>|[+\-*/%^<>=])', body)))
+        handlers.append({
+            "key": key, "name": name, "params": params[:500],
+            "source_offset": lhs_start, "body_bytes": len(body),
+            "branch_conditions": thresholds[:40],
+            "table_index_candidates": table_refs[:100],
+            "api_calls": [a+"."+b for a,b in api_refs],
+            "return_count": returns, "operator_set": ops,
+            "body_preview": body[:1800],
+        })
+        if len(handlers) >= limit:
+            break
+    numeric_keys = [int(h["key"]) for h in handlers if h["key"] and h["key"].isdigit()]
+    return {
+        "handler_count": len(handlers),
+        "numeric_handler_keys": sorted(set(numeric_keys)),
+        "named_handler_count": sum(1 for h in handlers if h["name"]),
+        "handlers": handlers,
+        "lexer_token_count": len(toks),
+        "note": "Handler keys and branch predicates are structural candidates; no opcode meaning is assigned without behavioral validation."
+    }
+
+
+def _luraph_vm_recovery_report(source: str) -> dict:
+    base = analyze_luraph_cross_version(source)
+    inv = _luraph_handler_inventory(source)
+    # Extract direct dispatch/table patterns without asserting their meaning.
+    dispatch = []
+    for pat in (
+        r'\b([A-Za-z_]\w*)\s*\[\s*([A-Za-z_]\w*)\s*\]\s*\(',
+        r'\b([A-Za-z_]\w*)\s*\[\s*(\d{1,4})\s*\]\s*[,;)]',
+        r'\b([A-Za-z_]\w*)\s*\[\s*([A-Za-z_]\w*)\s*\]\s*[,;)]',
+    ):
+        for m in re.finditer(pat, source):
+            dispatch.append({"table": m.group(1), "index": m.group(2), "offset": m.start()})
+            if len(dispatch) >= 500:
+                break
+    base["vm_handler_inventory"] = inv
+    base["dispatch_access_candidates"] = dispatch[:500]
+    base["recovery_level"] = "vm-handler-inventory-and-static-control-flow"
+    base["limitations"] = [
+        "This pass extracts handler bodies, branch predicates, table-index references and API calls; these are not yet proven opcode semantics.",
+        "Version-specific payload decoding and encryption keys must be recovered before lifting encrypted bytecode.",
+        "Source-level control flow requires a verified operand schema and behavioral tests against known input/output pairs.",
+        "Exact original variable names, comments and formatting cannot generally be recovered from an obfuscated representation."
+    ]
+    return base
+
+
+def recover_luraph_cross_version(source: str) -> dict:
+    report = _luraph_vm_recovery_report(source)
+    version = report["version"]
+    strings = report["strings"]
+    lines = [
+        f"-- Decomrap Luraph cross-version recovery report v{version}",
+        "-- Static structural recovery; protected bytecode was not executed.",
+        f"-- VM family: {report['family']}",
+        f"-- Input bytes: {report['source_bytes']}",
+        f"-- Functions: {report['function_count']}  keyed handlers: {report['numeric_keyed_function_count']}",
+        f"-- LPH payloads: {report['payload_count']}  strings: {report['string_count']}",
+        "-- Feature flags:",
+    ]
+    for key, value in report["features"].items():
+        lines.append(f"--   {key}: {value}")
+    lines.append("-- API surface: " + ", ".join(report["api_calls"][:120]))
+    lines.append("-- Numeric constants are candidates only; they are NOT opcode mappings.")
+    inv = report.get("vm_handler_inventory", {})
+    lines.append(f"-- Extracted VM handler candidates: {inv.get('handler_count', 0)}")
+    lines.append("-- Numeric handler keys: " + ", ".join(map(str, inv.get("numeric_handler_keys", [])[:300])))
+    lines.append("-- Handler body inventory (JSON; structural evidence only):")
+    lines.append("-- " + json.dumps(inv.get("handlers", [])[:160], ensure_ascii=True, separators=(",", ":"))[:48000].replace("\\n", " "))
+    lines.append("")
+    lines.append("local __decomrap_strings = {")
+    for i, value in enumerate(strings[:500], 1):
+        # JSON string syntax is compatible with Lua for ordinary escaped strings.
+        lines.append(f"  [{i}] = {json.dumps(value, ensure_ascii=True)},")
+    lines.extend(["}", "", "return __decomrap_strings", "", "-- Recovery limitations:"])
+    lines.extend("-- " + item for item in report["limitations"])
+    return {
+        "success": False, "status": "partial", "source": "\n".join(lines) + "\n",
+        "tool_used": "luraph_cross_version_static_vm",
+        "warning": "정적 구조/문자열 복원 단계입니다. VM 명령어 의미가 검증되지 않아 원본 제어흐름 복원은 완료되지 않았습니다.",
+        "obfuscator": "Luraph", "version": version,
+        "dump": {"luraph_vm_analysis": report},
+        "logs": [
+            {"stage": "detect", "name": "Luraph version registry", "ok": True, "message": f"v{version} / {report['family']}"},
+            {"stage": "analyze", "name": "VM structure", "ok": True, "message": f"{report['function_count']} functions; {report['payload_count']} payloads"},
+            {"stage": "lift", "name": "verified opcode lifting", "ok": False, "message": "opcode map not verified for this version"},
+        ],
+    }
+
+
+
+
+
+# ═══════════════════════════════════════════════════════════════
+# Luraph evidence-driven VM recovery layer
+# ═══════════════════════════════════════════════════════════════
+
+def _luraph_classify_handler(handler: dict) -> dict:
+    """Classify handler behavior from observable source features only."""
+    body = handler.get("body_preview", "")
+    compact = re.sub(r"\s+", "", body)
+    apis = set(handler.get("api_calls", []))
+    classes = []
+    if re.search(r"\b(?:buffer\.readu8|buffer\.readu16|buffer\.readu32|string\.byte)\b", body):
+        classes.append("operand_or_byte_read")
+    if re.search(r"\b(?:buffer\.writeu8|buffer\.writeu16|buffer\.writeu32|string\.char)\b", body):
+        classes.append("byte_or_string_write")
+    if re.search(r"(?<![<>=~])[+\-*/%^]", body):
+        classes.append("arithmetic_candidate")
+    if re.search(r"\b(?:bit32\.(?:band|bor|bxor|lshift|rshift|arshift)|[&|~]|<<|>>)\b", body):
+        classes.append("bitwise_candidate")
+    if re.search(r"\b(?:return|select|unpack|table\.unpack)\b", body):
+        classes.append("return_or_call")
+    if re.search(r"\b(?:setmetatable|rawget|rawset|type|typeof)\b", body):
+        classes.append("table_or_type_operation")
+    if re.search(r"\b(?:coroutine\.yield|coroutine\.resume|pcall|xpcall)\b", body):
+        classes.append("call_or_yield")
+    if re.search(r"\b(?:if|elseif)\b", body):
+        classes.append("conditional")
+    if not classes:
+        classes.append("unknown")
+    return {
+        "candidate_operation_classes": classes,
+        "body_compact_bytes": len(compact),
+        "evidence_strength": "low" if classes == ["unknown"] else "heuristic",
+        "semantic_opcode_verified": False,
+    }
+
+
+def _luraph_opcode_evidence(source: str, inventory: dict) -> dict:
+    """Build an evidence ledger; never equate numeric constants with opcodes."""
+    branch_values = []
+    branch_re = re.compile(
+        r"\b(?:if|elseif)\s+([^;\n]{1,160}?)\s*(==|~=|<=|>=|<|>)\s*(0[xX][0-9a-fA-F_]+|\d{1,8})\s+then"
+    )
+    for m in branch_re.finditer(source):
+        raw = m.group(3)
+        try:
+            value = int(raw.replace("_", ""), 0)
+        except ValueError:
+            continue
+        if 0 <= value <= 0xFFFFFFFF:
+            branch_values.append({
+                "lhs": m.group(1).strip()[:100],
+                "operator": m.group(2),
+                "value": value,
+                "offset": m.start(),
+            })
+
+    handlers = []
+    for h in inventory.get("handlers", []):
+        row = dict(h)
+        row.update(_luraph_classify_handler(h))
+        handlers.append(row)
+
+    # Cursor/operand-reader patterns are evidence for a bytecode reader, not a
+    # complete operand schema.
+    cursor_patterns = {
+        "increment_by_one": len(re.findall(r"\b[A-Za-z_]\w*\s*=\s*[A-Za-z_]\w*\s*\+\s*1\b", source)),
+        "buffer_reads": len(re.findall(r"\bbuffer\.readu(?:8|16|32|64)\s*\(", source)),
+        "buffer_writes": len(re.findall(r"\bbuffer\.writeu(?:8|16|32|64)\s*\(", source)),
+        "string_byte_reads": len(re.findall(r"\bstring\.byte\s*\(", source)),
+        "unpack_calls": len(re.findall(r"\b(?:string\.)?unpack\s*\(", source)),
+    }
+    decoder_signals = {
+        "base85_alphabet_arithmetic": bool(re.search(r"\*\s*85|\b85\s*\*", source)),
+        "lzma_range_decoder_shape": all(x in source for x in ("0x00FFFFFF", "2048", "1024")),
+        "xor_operations": len(re.findall(r"\b(?:bit32\.bxor|bxor)\s*\(", source)),
+        "pack_unpack_calls": len(re.findall(r"\bstring\.(?:pack|unpack)\s*\(", source)),
+        "compression_api": bool(re.search(r"\b(?:decompress|inflate|lzma)\b", source, re.I)),
+    }
+    return {
+        "branch_comparison_evidence": branch_values[:1500],
+        "branch_comparison_count": len(branch_values),
+        "handler_semantic_candidates": handlers[:1200],
+        "cursor_and_operand_reader_signals": cursor_patterns,
+        "decoder_signals": decoder_signals,
+        "verified_opcode_map": False,
+        "note": "These are source-derived evidence candidates. Numeric branch values are not assigned opcode meanings without verified dispatch and operand behavior.",
+    }
+
+
+def _luraph_add_evidence(source: str, result: dict) -> dict:
+    """Attach version-specific structural evidence to any Luraph recovery path."""
+    if not isinstance(result, dict):
+        return result
+    try:
+        inventory = _luraph_handler_inventory(source, limit=1200)
+        evidence = _luraph_opcode_evidence(source, inventory)
+        report = result.setdefault("dump", {}).setdefault("luraph_vm_analysis", {})
+        report["advanced_vm_evidence"] = evidence
+        report["vm_handler_inventory"] = inventory
+        result.setdefault("logs", []).append({
+            "stage": "vm-analysis",
+            "name": "handler/operand evidence extraction",
+            "ok": True,
+            "message": (
+                f"{inventory.get('handler_count', 0)} handler candidates; "
+                f"{evidence.get('branch_comparison_count', 0)} branch comparisons; "
+                f"verified opcode map=False"
+            ),
+        })
+        # Keep status honest: a successful static parse is not a successful lift.
+        if result.get("status") == "ok" and not evidence.get("verified_opcode_map"):
+            result["status"] = "partial"
+            result["success"] = False
+        # Add concise, reproducible evidence to textual output.
+        summary = [
+            "",
+            "-- Advanced VM evidence (heuristic; not a verified devirtualization)",
+            f"-- Handler candidates: {inventory.get('handler_count', 0)}",
+            f"-- Branch comparison candidates: {evidence.get('branch_comparison_count', 0)}",
+            "-- Operand reader signals: " + json.dumps(evidence.get("cursor_and_operand_reader_signals", {}), sort_keys=True),
+            "-- Decoder signals: " + json.dumps(evidence.get("decoder_signals", {}), sort_keys=True),
+            "-- Verified opcode map: false",
+        ]
+        if isinstance(result.get("source"), str):
+            result["source"] = result["source"].rstrip() + "\n" + "\n".join(summary) + "\n"
+        result["recovery_capabilities"] = {
+            "version_detection": True,
+            "payload_transport_analysis": True,
+            "handler_inventory": True,
+            "branch_evidence": True,
+            "operand_reader_evidence": True,
+            "verified_bytecode_lifting": False,
+            "exact_original_source_recovery": False,
+        }
+    except Exception as exc:
+        result.setdefault("logs", []).append({
+            "stage": "vm-analysis", "name": "advanced evidence extraction",
+            "ok": False, "message": f"{type(exc).__name__}: {exc}",
+        })
+    return result
+
+
 def recover(source: str, forced: Optional[list[dict]] = None) -> dict:
     logs: list[dict] = []
+
+    # Explicit version registry: known dedicated engines first, then a safe
+    # cross-version structural fallback for Luraph releases without a verified lifter.
+    _lph_version = detect_luraph_version(source)
+    if _lph_version and not forced:
+        if detect_luraph_v14_legacy(source):
+            return _luraph_add_evidence(source, recover_luraph_v14_legacy(source))
+        if _lph_version.startswith(("15.0", "15.2")):
+            return _luraph_add_evidence(source, recover_luraph_cross_version(source))
+
+    if detect_luraph_v14_legacy(source) and not forced:
+        return _luraph_add_evidence(source, recover_luraph_v14_legacy(source))
 
     def log(stage, name, ok, msg, detail=""):
         logs.append({"stage": stage, "name": name, "ok": ok, "message": msg, "detail": detail})
@@ -4290,13 +4967,13 @@ def recover(source: str, forced: Optional[list[dict]] = None) -> dict:
     if detect_luraph_v151(source) and not forced:
         r151 = recover_luraph_v151(source)
         if r151.get("source"):
-            return r151
+            return _luraph_add_evidence(source, r151)
 
     # Dedicated Luraph v14.7 path (merged engine) — peel → lift → source
     if detect_luraph_v147(source) and not forced:
         r147 = recover_luraph_v147(source)
         if r147.get("source"):
-            return r147
+            return _luraph_add_evidence(source, r147)
 
     analysis = analyze_code(source)
     hits = forced or detect_all_vms(source)
@@ -4346,7 +5023,9 @@ def recover(source: str, forced: Optional[list[dict]] = None) -> dict:
                     "obfuscator": analysis.obfuscator,
                     "version": analysis.version,
                 }
-        # 전용 엔진이 이미 위에서 처리 못 했으면 정적 리포트
+        # 전용 엔진이 이미 위에서 처리 못 했으면 버전 공통 정적 분석기 사용
+        if _lph_version:
+            return _luraph_add_evidence(source, recover_luraph_cross_version(source))
         log(4, "샌드박스 실행(덤프)", True, "스킵 — Luraph 대형 VM")
         report = [
             "-- Luraph 대형 스크립트 정적 경로 (구문검증 타임아웃 회피)",
